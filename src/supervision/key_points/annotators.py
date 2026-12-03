@@ -6,17 +6,81 @@ import numpy as np
 import numpy.typing as npt
 
 from supervision import _cv2 as cv2
+from supervision.annotators.core import _color_for_canvas
+from supervision.annotators.utils import (
+    ColorLookup,
+    _get_color_by_index,
+    _resolve_color_idx,
+)
+from supervision.config import KEYPOINT_COVARIANCE_DATA_FIELD
 from supervision.detection.utils.boxes import pad_boxes, spread_out_boxes
 from supervision.draw.base import ImageType
-from supervision.draw.color import Color
+from supervision.draw.color import Color, ColorPalette
 from supervision.draw.utils import draw_rounded_rectangle
 from supervision.geometry.core import Rect
 from supervision.key_points.core import KeyPoints
 from supervision.key_points.skeletons import SKELETONS_BY_VERTEX_COUNT
 from supervision.utils.conversion import ensure_cv2_image_for_class_method
+from supervision.utils.internal import warn_deprecated
 from supervision.utils.logger import _get_logger
 
 logger = _get_logger(__name__)
+
+#: Color lookups keypoint annotators can resolve; ``KeyPoints`` carry no ``tracker_id``.
+_SUPPORTED_KEYPOINT_COLOR_LOOKUPS: frozenset[ColorLookup] = frozenset(
+    {ColorLookup.INDEX, ColorLookup.CLASS, ColorLookup.KEYPOINT}
+)
+
+
+def _validate_keypoint_color_lookup(color_lookup: ColorLookup) -> ColorLookup:
+    """Reject color lookups that keypoint annotators can never resolve.
+
+    Runs at construction for every color type, so a plain
+    :class:`~supervision.draw.color.Color` fails the same way as a
+    :class:`~supervision.draw.color.ColorPalette`. Data-dependent checks, such
+    as ``CLASS`` without ``class_id``, stay at annotate time.
+
+    Args:
+        color_lookup: The requested color lookup strategy.
+
+    Returns:
+        The validated color lookup, unchanged.
+
+    Raises:
+        ValueError: If ``color_lookup`` is not ``INDEX``, ``CLASS`` or
+            ``KEYPOINT``.
+    """
+    if color_lookup not in _SUPPORTED_KEYPOINT_COLOR_LOOKUPS:
+        raise ValueError(
+            f"color_lookup={color_lookup} is not supported for keypoint "
+            "annotators; supported lookups: INDEX, CLASS, KEYPOINT. "
+            "KeyPoints carry no tracker_id."
+        )
+    return color_lookup
+
+
+def _resolve_keypoint_color(
+    color: Color | ColorPalette,
+    color_lookup: ColorLookup,
+    key_points: KeyPoints,
+    instance_idx: int,
+    keypoint_idx: int = 0,
+) -> Color:
+    """Resolve a single color for a keypoint annotation.
+
+    Fast path: when *color* is a plain ``Color``, returns it directly.
+    """
+    if isinstance(color, Color):
+        return color
+
+    idx = _resolve_color_idx(
+        instance_idx=instance_idx,
+        color_lookup=color_lookup,
+        count=len(key_points),
+        class_id=key_points.class_id,
+        keypoint_idx=keypoint_idx,
+    )
+    return _get_color_by_index(color=color, idx=idx)
 
 
 def _validate_edge_indices(edge: tuple[int, int], vertex_count: int) -> tuple[int, int]:
@@ -31,6 +95,21 @@ def _validate_edge_indices(edge: tuple[int, int], vertex_count: int) -> tuple[in
     return vertex_a - 1, vertex_b - 1
 
 
+def _has_finite_coordinates(point: npt.ArrayLike) -> bool:
+    """Report whether a keypoint carries coordinates that can be rasterized.
+
+    Pose estimators mark an undetected or occluded keypoint with `NaN` rather than
+    dropping it, and :class:`~supervision.key_points.core.KeyPoints` accepts
+    those values, so annotators receive them routinely. Every drawing helper
+    below converts a coordinate to `int`, which raises
+    on `NaN` and on an infinity, and `np.allclose(point, 0)` does not catch either.
+    :meth:`~supervision.key_points.core.KeyPoints.as_detections` already
+    excludes non-finite coordinates; this keeps the annotators on the same rule
+    instead of aborting the whole frame.
+    """
+    return bool(np.isfinite(point).all())
+
+
 class BaseKeyPointAnnotator(ABC):
     @abstractmethod
     def annotate(self, scene: ImageType, key_points: KeyPoints) -> ImageType:
@@ -38,37 +117,50 @@ class BaseKeyPointAnnotator(ABC):
 
 
 class VertexAnnotator(BaseKeyPointAnnotator):
-    """
-    A class that specializes in drawing skeleton vertices on images. It uses
-    specified key points to determine the locations where the vertices should be
+    """A class that specializes in drawing skeleton vertices on images.
+
+    It uses specified key points to determine the locations where the vertices should be
     drawn.
     """
 
     def __init__(
         self,
-        color: Color = Color.ROBOFLOW,
+        color: Color | ColorPalette = Color.ROBOFLOW,
         radius: int = 4,
+        color_lookup: ColorLookup = ColorLookup.CLASS,
     ) -> None:
         """
         Args:
-            color: The color to use for annotating key points.
-            radius: The radius of the circles used to represent the key points.
+            color: The :class:`~supervision.draw.color.Color` or
+                :class:`~supervision.draw.color.ColorPalette` to use for
+                annotating key points.
+            radius: Radius of the drawn key point circles.
+            color_lookup: :class:`~supervision.annotators.utils.ColorLookup`
+                strategy for mapping palette colors to key points. Options are
+                ``INDEX`` (per-skeleton index), ``CLASS`` (per ``class_id``),
+                and ``KEYPOINT`` (per keypoint index within each skeleton).
+
+        Raises:
+            ValueError: If ``color_lookup`` is ``TRACK``;
+                :class:`~supervision.key_points.core.KeyPoints` carry no
+                ``tracker_id``.
         """
         self.color = color
         self.radius = radius
+        self.color_lookup = _validate_keypoint_color_lookup(color_lookup)
 
     @ensure_cv2_image_for_class_method
     def annotate(self, scene: ImageType, key_points: KeyPoints) -> ImageType:
-        """
-        Annotates the given scene with skeleton vertices based on the provided key
-        points. It draws circles at each key point location. Anchors marked as
-        not visible via ``key_points.visible`` are skipped.
+        """Annotates the given scene with skeleton vertices based on the provided key
+        points. It draws circles at each key point location. Anchors marked as not
+        visible via ``key_points.visible``, and anchors whose coordinates are not
+        finite, are skipped.
 
         Args:
             scene: The image where skeleton vertices will be drawn. `ImageType` is a
                 flexible type, accepting either `numpy.ndarray` or `PIL.Image.Image`.
-            key_points: A collection of key points where each key point consists of x
-                and y coordinates.
+            key_points: A collection of key points. Only the first two coordinate
+                channels, x and y, determine pixel positions.
 
         Returns:
             The annotated image, matching the type of `scene` (`numpy.ndarray`
@@ -96,24 +188,52 @@ class VertexAnnotator(BaseKeyPointAnnotator):
             >>> result = annotator.annotate(image.copy(), key_points)
 
             ```
+
+            Per-keypoint palette example:
+
+            ```pycon
+            >>> import numpy as np
+            >>> import supervision as sv
+            >>> image = np.zeros((800, 800, 3), dtype=np.uint8)
+            >>> key_points = sv.KeyPoints(
+            ...     xy=np.array(
+            ...         [[[400, 200], [300, 500], [500, 500]]],
+            ...         dtype=np.float32,
+            ...     ),
+            ... )
+            >>> annotator = sv.VertexAnnotator(
+            ...     color=sv.ColorPalette.DEFAULT,
+            ...     radius=10,
+            ...     color_lookup=sv.ColorLookup.KEYPOINT,
+            ... )
+            >>> result = annotator.annotate(image.copy(), key_points)
+
+            ```
         """
         if len(key_points) == 0:
             return scene
 
         for detection_index, xy in enumerate(key_points.xy):
-            for point_index, (x, y) in enumerate(xy):
-                if np.allclose((x, y), 0):
+            for point_index, (x, y) in enumerate(xy[:, :2]):
+                if np.allclose((x, y), 0) or not _has_finite_coordinates((x, y)):
                     continue
                 if (
                     key_points.visible is not None
                     and not key_points.visible[detection_index, point_index]
                 ):
                     continue
+                color = _resolve_keypoint_color(
+                    color=self.color,
+                    color_lookup=self.color_lookup,
+                    key_points=key_points,
+                    instance_idx=detection_index,
+                    keypoint_idx=point_index,
+                )
                 cv2.circle(
                     img=scene,
                     center=(int(x), int(y)),
                     radius=self.radius,
-                    color=self.color.as_bgr(),
+                    color=color.as_bgr(),
                     thickness=-1,
                 )
 
@@ -121,40 +241,55 @@ class VertexAnnotator(BaseKeyPointAnnotator):
 
 
 class EdgeAnnotator(BaseKeyPointAnnotator):
-    """
-    A class that specializes in drawing skeleton edges on images using specified key
-    points. It connects key points with lines to form the skeleton structure.
+    """A class that specializes in drawing skeleton edges on images using specified key
+    points.
+
+    It connects key points with lines to form the skeleton structure.
     """
 
     def __init__(
         self,
-        color: Color = Color.ROBOFLOW,
+        color: Color | ColorPalette = Color.ROBOFLOW,
         thickness: int = 2,
         edges: (
             Sequence[tuple[int, int]] | dict[int, Sequence[tuple[int, int]]] | None
         ) = None,
+        color_lookup: ColorLookup = ColorLookup.CLASS,
     ) -> None:
         """
         Args:
-            color: The color to use for the edges.
-            thickness: The thickness of the edges.
+            color: The :class:`~supervision.draw.color.Color` or
+                :class:`~supervision.draw.color.ColorPalette` to use for
+                annotating edges.
+            thickness: Thickness of the edge lines.
             edges: The edges to draw. If set to ``None``, will attempt to
                 auto-detect the skeleton by vertex count. A
                 ``Sequence[tuple[int, int]]`` applies a single skeleton to
                 every instance. A ``dict[int, Sequence[tuple[int, int]]]``
                 maps ``class_id`` to skeleton edges, enabling correct
                 rendering for datasets with multiple skeleton types.
+            color_lookup: :class:`~supervision.annotators.utils.ColorLookup`
+                strategy for mapping palette colors to edges. Options are
+                ``INDEX`` (per-skeleton index), ``CLASS`` (per ``class_id``),
+                and ``KEYPOINT`` (per keypoint index; an edge inherits the
+                color of its first endpoint).
+
+        Raises:
+            ValueError: If ``color_lookup`` is ``TRACK``;
+                :class:`~supervision.key_points.core.KeyPoints` carry no
+                ``tracker_id``.
         """
         self.color = color
         self.thickness = thickness
         self.edges = edges
+        self.color_lookup = _validate_keypoint_color_lookup(color_lookup)
 
     @ensure_cv2_image_for_class_method
     def annotate(self, scene: ImageType, key_points: KeyPoints) -> ImageType:
-        """
-        Annotates the given scene by drawing lines between specified key points to form
-        edges. Edges where either endpoint is marked as not visible via
-        ``key_points.visible`` are skipped.
+        """Annotates the given scene by drawing lines between specified key points to
+        form edges. Edges where either endpoint is marked as not visible via
+        ``key_points.visible``, or where either endpoint has a non-finite x/y
+        coordinate, are skipped. An extra coordinate does not affect drawing.
 
         Args:
             scene: The image where skeleton edges will be drawn. `ImageType` is a
@@ -219,6 +354,28 @@ class EdgeAnnotator(BaseKeyPointAnnotator):
             >>> result = annotator.annotate(image.copy(), key_points)
 
             ```
+
+            Per-keypoint palette example:
+
+            ```pycon
+            >>> import numpy as np
+            >>> import supervision as sv
+            >>> image = np.zeros((800, 800, 3), dtype=np.uint8)
+            >>> key_points = sv.KeyPoints(
+            ...     xy=np.array(
+            ...         [[[400, 200], [300, 500], [500, 500]]],
+            ...         dtype=np.float32,
+            ...     ),
+            ... )
+            >>> annotator = sv.EdgeAnnotator(
+            ...     color=sv.ColorPalette.DEFAULT,
+            ...     thickness=3,
+            ...     edges=[(1, 2), (1, 3)],
+            ...     color_lookup=sv.ColorLookup.KEYPOINT,
+            ... )
+            >>> result = annotator.annotate(image.copy(), key_points)
+
+            ```
         """
         if len(key_points) == 0:
             return scene
@@ -249,9 +406,13 @@ class EdgeAnnotator(BaseKeyPointAnnotator):
 
             for edge in edges:
                 idx_a, idx_b = _validate_edge_indices(edge=edge, vertex_count=len(xy))
-                xy_a = xy[idx_a]
-                xy_b = xy[idx_b]
+                xy_a = xy[idx_a, :2]
+                xy_b = xy[idx_b, :2]
                 if np.allclose(xy_a, 0) or np.allclose(xy_b, 0):
+                    continue
+                if not _has_finite_coordinates(xy_a) or not _has_finite_coordinates(
+                    xy_b
+                ):
                     continue
                 if key_points.visible is not None:
                     if (
@@ -260,11 +421,18 @@ class EdgeAnnotator(BaseKeyPointAnnotator):
                     ):
                         continue
 
+                color = _resolve_keypoint_color(
+                    color=self.color,
+                    color_lookup=self.color_lookup,
+                    key_points=key_points,
+                    instance_idx=detection_index,
+                    keypoint_idx=idx_a,
+                )
                 cv2.line(
                     img=scene,
                     pt1=(int(xy_a[0]), int(xy_a[1])),
                     pt2=(int(xy_b[0]), int(xy_b[1])),
-                    color=self.color.as_bgr(),
+                    color=color.as_bgr(),
                     thickness=self.thickness,
                 )
 
@@ -309,7 +477,7 @@ class _BaseVertexEllipseAnnotator(BaseKeyPointAnnotator):
         self.max_axis = max_axis
 
     def _get_covariances(self, key_points: KeyPoints) -> npt.NDArray[np.float32]:
-        covariances = key_points.data.get("covariance")
+        covariances = key_points.data.get(KEYPOINT_COVARIANCE_DATA_FIELD)
         if covariances is None:
             raise ValueError(
                 "key_points.data must contain 'covariance' with shape (N, K, 2, 2)."
@@ -343,14 +511,14 @@ class _BaseVertexEllipseAnnotator(BaseKeyPointAnnotator):
     def _iter_ellipse_params(
         self, key_points: KeyPoints
     ) -> list[list[tuple[tuple[int, int], tuple[int, int], float, float, Color]]]:
-        """Return ellipse params grouped by sigma level (outermost first)."""
+        """Return image-space ellipse params, using x/y, outermost level first."""
         covariances = self._get_covariances(key_points)
         levels: list[
             list[tuple[tuple[int, int], tuple[int, int], float, float, Color]]
         ] = [[] for _ in self.sigma]
         for detection_index, xy in enumerate(key_points.xy):
-            for point_index, (x, y) in enumerate(xy):
-                if np.allclose((x, y), 0):
+            for point_index, (x, y) in enumerate(xy[:, :2]):
+                if np.allclose((x, y), 0) or not _has_finite_coordinates((x, y)):
                     continue
                 if (
                     key_points.visible is not None
@@ -381,16 +549,14 @@ class _BaseVertexEllipseAnnotator(BaseKeyPointAnnotator):
 
 
 class VertexEllipseAreaAnnotator(_BaseVertexEllipseAnnotator):
-    """
-    Draws filled semi-transparent covariance ellipses at multiple sigma levels
-    around each keypoint, each ring in a different color.  This produces a
-    bullseye-like uncertainty visualization where inner rings represent higher
-    probability density.
+    """Draws filled semi-transparent covariance ellipses at multiple sigma levels around
+    each keypoint, each ring in a different color.  This produces a bullseye-like
+    uncertainty visualization where inner rings represent higher probability density.
 
     !!! warning
 
-        This annotator uses `key_points.data["covariance"]` with shape
-        `(N, K, 2, 2)` in pixel coordinates.
+    This annotator uses `key_points.data["covariance"]` with shape `(N, K, 2, 2)` in
+    pixel coordinates.
     """
 
     def __init__(
@@ -406,7 +572,8 @@ class VertexEllipseAreaAnnotator(_BaseVertexEllipseAnnotator):
                 innermost.  Accepts a single float or a sequence of floats.
                 Defaults to ``(1.0, 2.0, 3.0)``.
             color: The color for each sigma level.  Accepts a single
-                ``Color`` or a sequence of colors (one per sigma level).
+                :class:`~supervision.draw.color.Color` or a sequence of colors
+                (one per sigma level).
                 Defaults to ``(Color.GREEN, Color.YELLOW, Color.RED)``.
             opacity: Opacity of the overlay mask. Must be between ``0`` and
                 ``1``.
@@ -417,8 +584,9 @@ class VertexEllipseAreaAnnotator(_BaseVertexEllipseAnnotator):
 
     @ensure_cv2_image_for_class_method
     def annotate(self, scene: ImageType, key_points: KeyPoints) -> ImageType:
-        """
-        Draws filled semi-transparent covariance ellipses around each keypoint.
+        """Draws filled semi-transparent covariance ellipses around each keypoint.
+        Keypoints marked as not visible via ``key_points.visible``, and keypoints whose
+        coordinates are not finite, are skipped.
 
         Args:
             scene: The image to annotate. ``ImageType`` accepts either
@@ -484,14 +652,13 @@ class VertexEllipseAreaAnnotator(_BaseVertexEllipseAnnotator):
 
 
 class VertexEllipseOutlineAnnotator(_BaseVertexEllipseAnnotator):
-    """
-    Draws stroke-only concentric covariance ellipse rings at multiple sigma
-    levels around each keypoint.
+    """Draws stroke-only concentric covariance ellipse rings at multiple sigma levels
+    around each keypoint.
 
     !!! warning
 
-        This annotator uses `key_points.data["covariance"]` with shape
-        `(N, K, 2, 2)` in pixel coordinates.
+    This annotator uses `key_points.data["covariance"]` with shape `(N, K, 2, 2)` in
+    pixel coordinates.
     """
 
     def __init__(
@@ -507,7 +674,8 @@ class VertexEllipseOutlineAnnotator(_BaseVertexEllipseAnnotator):
                 innermost.  Accepts a single float or a sequence of floats.
                 Defaults to ``(1.0, 2.0, 3.0)``.
             color: The color for each sigma level.  Accepts a single
-                ``Color`` or a sequence of colors (one per sigma level).
+                :class:`~supervision.draw.color.Color` or a sequence of colors
+                (one per sigma level).
                 Defaults to ``(Color.GREEN, Color.YELLOW, Color.RED)``.
             thickness: Line thickness of the ellipse outlines.
             max_axis: Optional cap for ellipse semi-axis lengths in pixels.
@@ -517,8 +685,9 @@ class VertexEllipseOutlineAnnotator(_BaseVertexEllipseAnnotator):
 
     @ensure_cv2_image_for_class_method
     def annotate(self, scene: ImageType, key_points: KeyPoints) -> ImageType:
-        """
-        Draws stroke-only covariance ellipse outlines around each keypoint.
+        """Draws stroke-only covariance ellipse outlines around each keypoint. Keypoints
+        marked as not visible via ``key_points.visible``, and keypoints whose
+        coordinates are not finite, are skipped.
 
         Args:
             scene: The image to annotate. ``ImageType`` accepts either
@@ -583,16 +752,15 @@ class VertexEllipseOutlineAnnotator(_BaseVertexEllipseAnnotator):
 
 
 class VertexEllipseHaloAnnotator(_BaseVertexEllipseAnnotator):
-    """
-    Draws filled covariance ellipses with a radial fade: full opacity at the
-    center, smoothly falling off to zero at the ellipse boundary.  The falloff
-    follows a power curve controlled by ``decay``, producing a soft glow that
-    is strongest near the keypoint.
+    """Draws filled covariance ellipses with a radial fade: full opacity at the center,
+    smoothly falling off to zero at the ellipse boundary.  The falloff follows a power
+    curve controlled by ``decay``, producing a soft glow that is strongest near the
+    keypoint.
 
     !!! warning
 
-        This annotator uses `key_points.data["covariance"]` with shape
-        `(N, K, 2, 2)` in pixel coordinates.
+    This annotator uses `key_points.data["covariance"]` with shape `(N, K, 2, 2)` in
+    pixel coordinates.
     """
 
     _DECAY: float = 2.0
@@ -610,7 +778,8 @@ class VertexEllipseHaloAnnotator(_BaseVertexEllipseAnnotator):
                 innermost.  Accepts a single float or a sequence of floats.
                 Defaults to ``(1.0, 2.0, 3.0)``.
             color: The color for each sigma level.  Accepts a single
-                ``Color`` or a sequence of colors (one per sigma level).
+                :class:`~supervision.draw.color.Color` or a sequence of colors
+                (one per sigma level).
                 Defaults to ``(Color.GREEN, Color.YELLOW, Color.RED)``.
             opacity: Peak opacity at the ellipse center. Must be between ``0``
                 and ``1``.
@@ -621,8 +790,9 @@ class VertexEllipseHaloAnnotator(_BaseVertexEllipseAnnotator):
 
     @ensure_cv2_image_for_class_method
     def annotate(self, scene: ImageType, key_points: KeyPoints) -> ImageType:
-        """
-        Draws radially-fading covariance ellipses around each keypoint.
+        """Draws radially-fading covariance ellipses around each keypoint. Keypoints
+        marked as not visible via ``key_points.visible``, and keypoints whose
+        coordinates are not finite, are skipped.
 
         Args:
             scene: The image to annotate. ``ImageType`` accepts either
@@ -669,7 +839,8 @@ class VertexEllipseHaloAnnotator(_BaseVertexEllipseAnnotator):
             return scene
 
         h, w = scene.shape[:2]
-        composite: npt.NDArray[np.float32] = scene.astype(np.float32)
+        # Blend in an (H, W, C) view so a grayscale scene broadcasts like a BGR one.
+        composite: npt.NDArray[np.float32] = np.atleast_3d(scene).astype(np.float32)
 
         for level in self._iter_ellipse_params(key_points):
             for center, axis_lengths, angle, _sigma, color in level:
@@ -677,9 +848,13 @@ class VertexEllipseHaloAnnotator(_BaseVertexEllipseAnnotator):
                 if ax == 0 or ay == 0:
                     continue
 
+                # `ax` runs along `angle`, not along the image x axis, so the region
+                # must cover the rotated ellipse's bounding box or a vertical or
+                # diagonal ellipse is cut off.
                 pad = 2
-                roi_half_w = ax + pad
-                roi_half_h = ay + pad
+                cos_t, sin_t = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+                roi_half_w = int(np.ceil(np.hypot(ax * cos_t, ay * sin_t))) + pad
+                roi_half_h = int(np.ceil(np.hypot(ax * sin_t, ay * cos_t))) + pad
                 cx, cy = center
 
                 x_min = max(cx - roi_half_w, 0)
@@ -707,12 +882,14 @@ class VertexEllipseHaloAnnotator(_BaseVertexEllipseAnnotator):
 
                 scaled_alpha = falloff * self.opacity
 
-                bgr = np.array(color.as_bgr(), dtype=np.float32)
+                pixel = np.array(
+                    _color_for_canvas(color.as_bgr(), scene), dtype=np.float32
+                )
                 roi = composite[y_min:y_max, x_min:x_max]
                 alpha_3 = scaled_alpha[:, :, np.newaxis]
-                roi[:] = roi * (1 - alpha_3) + bgr * alpha_3
+                roi[:] = roi * (1 - alpha_3) + pixel * alpha_3
 
-        np.copyto(scene, composite.astype(np.uint8))
+        np.copyto(scene, composite.astype(np.uint8).reshape(scene.shape))
         return scene
 
 
@@ -720,37 +897,69 @@ VertexEllipseAnnotator = VertexEllipseAreaAnnotator
 
 
 class VertexLabelAnnotator:
-    """
-    A class that draws labels of skeleton vertices on images. It uses specified key
-    points to determine the locations where the vertices should be drawn.
+    """A class that draws labels of skeleton vertices on images.
+
+    It uses specified key points to determine the locations where the vertices should be
+    drawn.
     """
 
     def __init__(
         self,
-        color: Color | list[Color] = Color.ROBOFLOW,
-        text_color: Color | list[Color] = Color.WHITE,
+        color: Color | list[Color] | ColorPalette = Color.ROBOFLOW,
+        text_color: Color | list[Color] | ColorPalette = Color.WHITE,
         text_scale: float = 0.5,
         text_thickness: int = 1,
         text_padding: int = 10,
         border_radius: int = 0,
         smart_position: bool = False,
-    ):
+        color_lookup: ColorLookup = ColorLookup.CLASS,
+    ) -> None:
         """
         Args:
-            color: The color to use for each keypoint label. If a list is
-                provided, the colors will be used in order for each keypoint.
-            text_color: The color to use for the labels. If a list is
-                provided, the colors will be used in order for each keypoint.
-            text_scale: The scale of the text.
-            text_thickness: The thickness of the text.
-            text_padding: The padding around the text.
-            border_radius: The radius of the rounded corners of the boxes.
-                Set to a high value to produce circles.
-            smart_position: Spread out the labels to avoid overlap.
+            color: The color to use for each keypoint label. A single
+                :class:`~supervision.draw.color.Color` applies uniformly. A
+                :class:`~supervision.draw.color.ColorPalette` selects colors
+                via the ``color_lookup`` strategy. Passing a ``list[Color]``
+                is **deprecated in** ``0.32.0`` (removed in ``0.35.0``); use a
+                :class:`~supervision.draw.color.ColorPalette` with
+                ``ColorLookup.KEYPOINT`` instead.
+            text_color: The color to use for the label text. Accepts the
+                same types as ``color``. Passing a ``list[Color]`` is
+                **deprecated in** ``0.32.0`` (removed in ``0.35.0``).
+            text_scale: Font scale for the text.
+            text_thickness: Thickness of the text characters.
+            text_padding: Padding around the text within its
+                background box.
+            border_radius: The radius to apply round edges. If the
+                selected value is higher than the lower dimension,
+                width or height, is clipped.
+            smart_position: Spread out the labels to avoid overlapping.
+            color_lookup: :class:`~supervision.annotators.utils.ColorLookup`
+                strategy for mapping palette colors to labels. Options are
+                ``INDEX`` (per-skeleton index), ``CLASS`` (per ``class_id``),
+                and ``KEYPOINT`` (per keypoint index within each skeleton).
+
+        Raises:
+            ValueError: If ``color_lookup`` is ``TRACK``;
+                :class:`~supervision.key_points.core.KeyPoints` carry no
+                ``tracker_id``.
         """
+        self.color_lookup = _validate_keypoint_color_lookup(color_lookup)
+        if isinstance(color, list):
+            warn_deprecated(
+                "Passing a list[Color] as 'color' to VertexLabelAnnotator "
+                "deprecated in `0.32.0`, removed in `0.35.0`. "
+                "Use 'ColorPalette' with 'ColorLookup.KEYPOINT'."
+            )
+        if isinstance(text_color, list):
+            warn_deprecated(
+                "Passing a list[Color] as 'text_color' to VertexLabelAnnotator "
+                "deprecated in `0.32.0`, removed in `0.35.0`. "
+                "Use 'ColorPalette' with 'ColorLookup.KEYPOINT'."
+            )
         self.border_radius: int = border_radius
-        self.color: Color | list[Color] = color
-        self.text_color: Color | list[Color] = text_color
+        self.color: Color | list[Color] | ColorPalette = color
+        self.text_color: Color | list[Color] | ColorPalette = text_color
         self.text_scale: float = text_scale
         self.text_thickness: int = text_thickness
         self.text_padding: int = text_padding
@@ -763,9 +972,9 @@ class VertexLabelAnnotator:
         key_points: KeyPoints,
         labels: list[str] | dict[int, list[str]] | None = None,
     ) -> ImageType:
-        """
-        Draws labels at skeleton vertex positions on the image. Vertices
-        marked not visible via ``key_points.visible`` are skipped.
+        """Draws labels at skeleton vertex positions on the image. Vertices marked not
+        visible via ``key_points.visible``, and vertices whose coordinates are not
+        finite, are skipped.
 
         Args:
             scene: The image where vertex labels will be drawn. `ImageType` is a
@@ -846,12 +1055,38 @@ class VertexLabelAnnotator:
             ... )
 
             ```
+
+            Per-keypoint palette example:
+
+            ```pycon
+            >>> import numpy as np
+            >>> import supervision as sv
+            >>> image = np.zeros((800, 800, 3), dtype=np.uint8)
+            >>> key_points = sv.KeyPoints(
+            ...     xy=np.array(
+            ...         [[[400, 200], [300, 500], [500, 500]]],
+            ...         dtype=np.float32,
+            ...     ),
+            ... )
+            >>> annotator = sv.VertexLabelAnnotator(
+            ...     color=sv.ColorPalette.DEFAULT,
+            ...     text_color=sv.Color.BLACK,
+            ...     color_lookup=sv.ColorLookup.KEYPOINT,
+            ... )
+            >>> result = annotator.annotate(
+            ...     scene=image.copy(),
+            ...     key_points=key_points,
+            ...     labels=["head", "L-foot", "R-foot"],
+            ... )
+
+            ```
         """
         font = cv2.FONT_HERSHEY_SIMPLEX
 
         skeletons_count, points_count, _ = key_points.xy.shape
         if skeletons_count == 0:
             return scene
+        self._validate_legacy_color_lists(points_count)
 
         all_anchors: list[tuple[int, int]] = []
         all_labels: list[str] = []
@@ -859,18 +1094,16 @@ class VertexLabelAnnotator:
         all_text_colors: list[Color] = []
 
         for i in range(skeletons_count):
-            xy = key_points.xy[i]
+            xy = key_points.xy[i, :, :2]
 
             class_id = (
                 int(key_points.class_id[i]) if key_points.class_id is not None else None
             )
             instance_labels = self._resolve_labels(labels, points_count, class_id)
-            instance_colors = self._resolve_color_list(self.color, points_count)
-            instance_text_colors = self._resolve_color_list(
-                self.text_color, points_count
-            )
 
             for j in range(points_count):
+                if not _has_finite_coordinates(xy[j]):
+                    continue
                 if key_points.visible is not None:
                     if not key_points.visible[i, j]:
                         continue
@@ -880,8 +1113,12 @@ class VertexLabelAnnotator:
                 anchor = (int(xy[j][0]), int(xy[j][1]))
                 all_anchors.append(anchor)
                 all_labels.append(instance_labels[j])
-                all_colors.append(instance_colors[j])
-                all_text_colors.append(instance_text_colors[j])
+                all_colors.append(
+                    self._resolve_label_color_legacy(self.color, key_points, i, j)
+                )
+                all_text_colors.append(
+                    self._resolve_label_color_legacy(self.text_color, key_points, i, j)
+                )
 
         if not all_anchors:
             return scene
@@ -978,17 +1215,64 @@ class VertexLabelAnnotator:
             )
         return resolved
 
-    @staticmethod
-    def _resolve_color_list(
-        colors: Color | list[Color],
-        points_count: int,
-    ) -> list[Color]:
-        """Return a per-keypoint color list for a single instance."""
-        if isinstance(colors, list):
-            if len(colors) != points_count:
+    def _validate_legacy_color_lists(self, points_count: int) -> None:
+        """Check deprecated ``list[Color]`` inputs hold one color per keypoint.
+
+        Runs once per ``annotate()`` call, before any visibility filtering, so a
+        wrong-length list fails on every frame, not only when a point is drawn.
+        Covers both ``color`` and ``text_color``.
+
+        Args:
+            points_count: Number of keypoints per skeleton.
+
+        Raises:
+            ValueError: If a ``list[Color]`` length differs from ``points_count``.
+        """
+        for color_input in (self.color, self.text_color):
+            if isinstance(color_input, list) and len(color_input) != points_count:
                 raise ValueError(
-                    f"Number of colors ({len(colors)}) must match "
+                    f"Number of colors ({len(color_input)}) must match "
                     f"number of key points ({points_count})."
                 )
-            return colors
-        return [colors] * points_count
+
+    def _resolve_label_color_legacy(
+        self,
+        color_input: Color | list[Color] | ColorPalette,
+        key_points: KeyPoints,
+        instance_idx: int,
+        keypoint_idx: int,
+    ) -> Color:
+        """Backward-compatibility shim for resolving a label color.
+
+        Handles the deprecated ``list[Color]`` input type by indexing
+        directly into the list. For :class:`~supervision.draw.color.Color`
+        and :class:`~supervision.draw.color.ColorPalette` inputs, delegates to
+        :func:`~supervision.key_points.annotators._resolve_keypoint_color`.
+
+        .. deprecated:: 0.32.0
+            When ``list[Color]`` support is removed in ``0.35.0``, delete this
+            method and call ``_resolve_keypoint_color`` directly. The call
+            sites in ``annotate()`` should change from::
+
+                self._resolve_label_color_legacy(self.color, ...)
+
+            to::
+
+                _resolve_keypoint_color(
+                    color=self.color,
+                    color_lookup=self.color_lookup,
+                    key_points=key_points,
+                    instance_idx=i,
+                    keypoint_idx=keypoint_idx,
+                )
+        """
+        if isinstance(color_input, list):
+            # Length already checked once per annotate() call.
+            return color_input[keypoint_idx]
+        return _resolve_keypoint_color(
+            color=color_input,
+            color_lookup=self.color_lookup,
+            key_points=key_points,
+            instance_idx=instance_idx,
+            keypoint_idx=keypoint_idx,
+        )

@@ -1,10 +1,14 @@
+from collections import UserDict
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any
+
 import numpy as np
 import pytest
 
 import supervision.detection.core as detection_core
 from supervision.config import CLASS_NAME_DATA_FIELD, ORIENTED_BOX_COORDINATES
-from supervision.detection.core import LMM, Detections
-from supervision.detection.vlm import VLM
+from supervision.detection.core import Detections
 from supervision.utils.internal import SupervisionWarnings
 from tests.helpers import (
     _FakeDeepSparseResults,
@@ -37,6 +41,7 @@ def test_from_yolov5_maps_columns_correctly() -> None:
 
     assert isinstance(det, Detections)
     np.testing.assert_allclose(det.xyxy, pred[:, :4])
+    assert det.confidence is not None
     np.testing.assert_allclose(det.confidence, pred[:, 4])
     np.testing.assert_array_equal(det.class_id, pred[:, 5].astype(int))
 
@@ -53,6 +58,7 @@ def test_from_ultralytics_boxes_branch_maps_fields_and_class_names() -> None:
     det = Detections.from_ultralytics(results)
 
     np.testing.assert_allclose(det.xyxy, xyxy)
+    assert det.confidence is not None
     np.testing.assert_allclose(det.confidence, conf)
     np.testing.assert_array_equal(det.class_id, cls.astype(int))
     assert det.tracker_id is None
@@ -62,10 +68,11 @@ def test_from_ultralytics_boxes_branch_maps_fields_and_class_names() -> None:
     np.testing.assert_array_equal(det.data[CLASS_NAME_DATA_FIELD], expected_names)
 
 
-def test_from_ultralytics_segmentation_only_branch_uses_masks_and_arange(
+def test_from_ultralytics_segmentation_only_keeps_class_zero_for_every_mask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    results = _FakeUltralyticsResults(boxes=None, names={}, length=3)
+    """One image with three masks yields three class-zero detections."""
+    results = _FakeUltralyticsResults(boxes=None, names={}, length=1)
 
     fake_masks = np.zeros((3, 10, 10), dtype=bool)
     fake_xyxy = np.array([[0, 0, 1, 1], [2, 2, 3, 3], [4, 4, 5, 5]], dtype=np.float32)
@@ -79,7 +86,7 @@ def test_from_ultralytics_segmentation_only_branch_uses_masks_and_arange(
 
     np.testing.assert_allclose(det.xyxy, fake_xyxy)
     np.testing.assert_array_equal(det.mask, fake_masks)
-    np.testing.assert_array_equal(det.class_id, np.arange(len(results)))
+    np.testing.assert_array_equal(det.class_id, np.zeros(len(fake_masks), dtype=int))
 
 
 def test_from_ultralytics_segmentation_only_without_masks_returns_empty() -> None:
@@ -94,6 +101,157 @@ def test_from_ultralytics_segmentation_only_without_masks_returns_empty() -> Non
     np.testing.assert_array_equal(
         det.data[CLASS_NAME_DATA_FIELD], np.array([], dtype=str)
     )
+
+
+class TestFromUltralyticsSemanticSegmentation:
+    """Detections.from_ultralytics for Ultralytics semantic segmentation results."""
+
+    def test_each_named_class_in_the_map_becomes_one_detection(self) -> None:
+        """Every class present gets one mask; the `255` ignore label is skipped."""
+        class_map = np.array(
+            [[0, 0, 2, 2], [0, 0, 2, 2], [255, 255, 0, 0]], dtype=np.uint8
+        )
+        results = _semantic_results(class_map, names={0: "road", 1: "car", 2: "person"})
+
+        det = Detections.from_ultralytics(results)
+
+        np.testing.assert_array_equal(det.class_id, [0, 2])
+        np.testing.assert_array_equal(det.mask, [class_map == 0, class_map == 2])
+        np.testing.assert_array_equal(det.xyxy, [[0, 0, 3, 2], [2, 0, 3, 1]])
+        np.testing.assert_array_equal(
+            det.data[CLASS_NAME_DATA_FIELD], ["road", "person"]
+        )
+        assert det.confidence is None
+
+    def test_single_class_map_keeps_its_foreground(self) -> None:
+        """A single-class model marks its class with `1` over a `0` background."""
+        class_map = np.array([[0, 1, 1], [0, 0, 1]], dtype=np.uint8)
+        results = _semantic_results(class_map, names={0: "crack"})
+
+        det = Detections.from_ultralytics(results)
+
+        np.testing.assert_array_equal(det.class_id, [0])
+        np.testing.assert_array_equal(det.mask, [class_map == 1])
+        np.testing.assert_array_equal(det.data[CLASS_NAME_DATA_FIELD], ["crack"])
+
+    def test_map_without_named_classes_returns_empty_detections(self) -> None:
+        """A map holding only background and ignore labels yields no detections."""
+        class_map = np.array([[0, 255], [255, 0]], dtype=np.uint8)
+        results = _semantic_results(class_map, names={0: "crack"})
+
+        det = Detections.from_ultralytics(results)
+
+        assert len(det) == 0
+        assert det.mask is None
+        assert det.xyxy.shape == (0, 4)
+        assert det.confidence is not None
+        assert det.confidence.shape == (0,)
+        assert len(det.data[CLASS_NAME_DATA_FIELD]) == 0
+
+    def test_unnamed_id_other_than_255_is_skipped(self) -> None:
+        """Any ID missing from `names` is skipped, not only the `255` ignore label."""
+        class_map = np.array([[0, 7], [2, 2]], dtype=np.uint8)
+        results = _semantic_results(class_map, names={0: "road", 2: "person"})
+
+        det = Detections.from_ultralytics(results)
+
+        np.testing.assert_array_equal(det.class_id, [0, 2])
+        np.testing.assert_array_equal(det.mask, [class_map == 0, class_map == 2])
+
+    def test_single_class_map_ignores_ids_other_than_one(self) -> None:
+        """A single-class model keeps only the `1` pixels, not other positive IDs."""
+        class_map = np.array([[0, 1, 2], [2, 1, 0]], dtype=np.uint8)
+        results = _semantic_results(class_map, names={0: "crack"})
+
+        det = Detections.from_ultralytics(results)
+
+        np.testing.assert_array_equal(det.class_id, [0])
+        np.testing.assert_array_equal(det.mask, [class_map == 1])
+
+    @pytest.mark.parametrize("backend", ["numpy", "tensor"])
+    @pytest.mark.parametrize(
+        "map_dtype",
+        [pytest.param(np.uint8, id="uint8"), pytest.param(np.int16, id="int16")],
+    )
+    def test_returns_boolean_masks_and_integer_ids_and_boxes(
+        self, backend: str, map_dtype: type
+    ) -> None:
+        """Masks are boolean, class IDs and boxes integer for any backend and dtype."""
+        class_map: np.ndarray = np.array([[0, 0, 1], [1, 1, 0]], dtype=map_dtype)
+        results = _semantic_results(
+            class_map, names={0: "road", 1: "car"}, backend=backend
+        )
+
+        det = Detections.from_ultralytics(results)
+
+        assert det.mask is not None
+        assert det.mask.dtype == np.bool_
+        assert det.mask.shape == (2, 2, 3)
+        assert det.class_id is not None
+        assert np.issubdtype(det.class_id.dtype, np.integer)
+        assert np.issubdtype(det.xyxy.dtype, np.integer)
+
+    @pytest.mark.parametrize(
+        ("class_map", "class_count", "expected_class_id"),
+        [
+            pytest.param(
+                np.array([[0, 255]], dtype=np.uint8),
+                256,
+                [0, 255],
+                id="uint8-256-classes",
+            ),
+            pytest.param(
+                np.array([[0, 255, 299]], dtype=np.int16),
+                300,
+                [0, 255, 299],
+                id="int16-300-classes",
+            ),
+        ],
+    )
+    def test_keeps_255_as_a_class_on_models_with_256_or_more_classes(
+        self,
+        class_map: np.ndarray,
+        class_count: int,
+        expected_class_id: list[int],
+    ) -> None:
+        """`255` is a real class on a model with 256 or more classes, as in summary."""
+        names = {i: f"class-{i}" for i in range(class_count)}
+        results = _semantic_results(class_map, names=names)
+
+        det = Detections.from_ultralytics(results)
+
+        np.testing.assert_array_equal(det.class_id, expected_class_id)
+        np.testing.assert_array_equal(
+            det.mask, [class_map == class_id for class_id in expected_class_id]
+        )
+
+    @pytest.mark.parametrize(
+        "class_map",
+        [
+            pytest.param(np.zeros((1, 2, 3), dtype=np.uint8), id="batched-3d"),
+            pytest.param(
+                np.array([[0.0, 1.5], [1.0, 0.0]], dtype=np.float32),
+                id="fractional-float",
+            ),
+        ],
+    )
+    def test_rejects_map_that_is_not_two_dimensional_integer(
+        self, class_map: np.ndarray
+    ) -> None:
+        """A batched or non-integer map raises instead of failing late or losing IDs."""
+        results = _semantic_results(class_map, names={0: "road", 1: "car"})
+
+        with pytest.raises(ValueError, match=r"semantic_mask.*single-channel integer"):
+            Detections.from_ultralytics(results)
+
+
+def _semantic_results(
+    class_map: np.ndarray, names: dict[int, str], backend: str = "tensor"
+) -> _FakeUltralyticsResults:
+    """Build Ultralytics results holding only a semantic class map."""
+    data = class_map if backend == "numpy" else _FakeTensor(class_map)
+    semantic_mask = SimpleNamespace(data=data)
+    return _FakeUltralyticsResults(boxes=None, names=names, semantic_mask=semantic_mask)
 
 
 @pytest.mark.parametrize(
@@ -131,6 +289,7 @@ def test_from_yolo_nas_handles_empty_and_non_empty(
     assert len(det) == expected_len
     if expected_len > 0:
         np.testing.assert_allclose(det.xyxy, bboxes)
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, conf)
         np.testing.assert_array_equal(det.class_id, labels.astype(int))
 
@@ -149,6 +308,7 @@ def test_from_tensorflow_scales_axes_on_non_square_image() -> None:
 
     # xmin=0.2*1000, ymin=0.1*500, xmax=0.6*1000, ymax=0.5*500
     np.testing.assert_allclose(det.xyxy, [[200.0, 50.0, 600.0, 250.0]])
+    assert det.confidence is not None
     np.testing.assert_allclose(det.confidence, [0.9])
     np.testing.assert_array_equal(det.class_id, [1])
 
@@ -167,35 +327,6 @@ def test_from_tensorflow_does_not_mutate_source_boxes() -> None:
 
     np.testing.assert_array_equal(source_boxes, original)
     np.testing.assert_allclose(det.xyxy, [[200.0, 50.0, 600.0, 250.0]])
-
-
-class TestFromLMMMapping:
-    """`from_lmm` must map every LMM member to a VLM without raising KeyError."""
-
-    @pytest.mark.parametrize(
-        "lmm_member",
-        [pytest.param(member, id=member.name.lower()) for member in LMM],
-    )
-    def test_from_lmm_maps_every_member_to_vlm(
-        self, lmm_member: LMM, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Each LMM member dispatches to the VLM sharing its value with args intact."""
-        captured: dict[str, object] = {}
-
-        def fake_from_vlm(vlm: VLM, result: str, **kwargs: object) -> Detections:
-            captured["vlm"] = vlm
-            captured["result"] = result
-            captured["kwargs"] = kwargs
-            return Detections.empty()
-
-        monkeypatch.setattr(Detections, "from_vlm", staticmethod(fake_from_vlm))
-
-        Detections.from_lmm(lmm_member, result="sentinel", resolution_wh=(10, 10))
-
-        assert isinstance(captured["vlm"], VLM)
-        assert captured["vlm"].value == lmm_member.value  # type: ignore[union-attr]
-        assert captured["result"] == "sentinel"
-        assert captured["kwargs"]["resolution_wh"] == (10, 10)  # type: ignore[index]
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +352,7 @@ class TestFromTransformers:
 
         np.testing.assert_allclose(det.xyxy, xyxy)
         np.testing.assert_array_equal(det.class_id, labels.astype(int))
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, scores)
 
     def test_detection_path_empty_returns_zero_detections(self) -> None:
@@ -236,7 +368,7 @@ class TestFromTransformers:
         assert len(det) == 0
 
     def test_detection_path_with_id2label_populates_class_names(self) -> None:
-        """id2label mapping adds class name strings to data dict."""
+        """Id2label mapping adds class name strings to data dict."""
         labels = np.array([0, 1], dtype=np.int64)
         result = {
             "boxes": _FakeDetachTensor(np.zeros((2, 4), dtype=np.float32)),
@@ -247,6 +379,54 @@ class TestFromTransformers:
         det = Detections.from_transformers(result, id2label={0: "cat", 1: "dog"})
 
         np.testing.assert_array_equal(det.data[CLASS_NAME_DATA_FIELD], ["cat", "dog"])
+
+    @pytest.mark.parametrize("dtype_name", ["bfloat16", "float16", "float32"])
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    def test_detection_path_accepts_tensor_precisions(
+        self, dtype_name: str, requires_grad: bool
+    ) -> None:
+        """Half-precision model outputs load, with bfloat16 widened to float32."""
+        torch = pytest.importorskip("torch")
+        dtype = getattr(torch, dtype_name)
+        boxes = torch.tensor([[10.0, 20.0, 30.0, 40.0]], dtype=dtype)
+        scores = torch.tensor([0.5], dtype=dtype)
+        boxes.requires_grad_(requires_grad)
+        scores.requires_grad_(requires_grad)
+        result = {"boxes": boxes, "labels": torch.tensor([1]), "scores": scores}
+        expected_dtype = np.float32 if dtype_name == "bfloat16" else dtype_name
+
+        det = Detections.from_transformers(result)
+
+        np.testing.assert_array_equal(det.xyxy, [[10.0, 20.0, 30.0, 40.0]])
+        assert det.xyxy.dtype == expected_dtype
+        assert det.confidence is not None
+        np.testing.assert_array_equal(det.confidence, [0.5])
+        assert det.confidence.dtype == expected_dtype
+        np.testing.assert_array_equal(det.class_id, [1])
+
+    def test_v4_segmentation_path_accepts_bfloat16_outputs(self) -> None:
+        """V4 instance results with bfloat16 boxes and scores load as float32."""
+        torch = pytest.importorskip("torch")
+        masks = torch.zeros((1, 1, 4, 4), dtype=torch.bfloat16)
+        masks[0, 0, :2, :2] = 1
+        result = {
+            "boxes": torch.tensor([[0.0, 0.0, 2.0, 2.0]], dtype=torch.bfloat16),
+            "masks": masks,
+            "labels": torch.tensor([3]),
+            "scores": torch.tensor([0.75], dtype=torch.bfloat16),
+        }
+
+        det = Detections.from_transformers(result)
+
+        assert det.mask is not None
+        assert det.mask.shape == (1, 4, 4)
+        np.testing.assert_array_equal(det.mask[0][:2, :2], np.ones((2, 2), dtype=bool))
+        np.testing.assert_array_equal(det.area, [4])
+        np.testing.assert_array_equal(det.xyxy, [[0.0, 0.0, 2.0, 2.0]])
+        assert det.confidence is not None
+        np.testing.assert_array_equal(det.confidence, [0.75])
+        assert det.xyxy.dtype == np.float32
+        assert det.confidence.dtype == np.float32
 
     def test_v4_segmentation_masks_without_boxes_yield_correct_shape(self) -> None:
         """V4 segmentation with masks-only produces mask of shape (N, H, W)."""
@@ -302,7 +482,33 @@ class TestFromTransformers:
 
         assert len(det) == 2
         np.testing.assert_array_equal(det.class_id, [0, 1])
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, [0.9, 0.8])
+
+    def test_v5_semantic_output_with_scores_uses_class_map(self) -> None:
+        """Score-bearing semantic output has no segments_info but still yields masks."""
+        segmentation = np.array([[0, 1, 1], [0, 2, 2]], dtype=np.int64)
+        result = UserDict(
+            {
+                "segmentation": _FakeDetachTensor(segmentation),
+                "segmentation_scores": _FakeDetachTensor(
+                    np.zeros((3, 2, 3), dtype=np.float32)
+                ),
+            }
+        )
+
+        det = Detections.from_transformers(
+            result,  # type: ignore[arg-type]
+            id2label={0: "background", 1: "cat", 2: "dog"},
+        )
+
+        assert isinstance(det.mask, np.ndarray)
+        np.testing.assert_array_equal(det.class_id, [0, 1, 2])
+        np.testing.assert_array_equal(det.mask[1], segmentation == 1)
+        np.testing.assert_array_equal(
+            det.data[CLASS_NAME_DATA_FIELD], ["background", "cat", "dog"]
+        )
+        assert det.confidence is None
 
     def test_unrecognised_keys_raise_value_error(self) -> None:
         """Dict with no valid keys (no boxes/masks/segmentation) raises ValueError."""
@@ -329,6 +535,7 @@ class TestFromDetectron2:
         det = Detections.from_detectron2(result)
 
         np.testing.assert_allclose(det.xyxy, xyxy)
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, scores)
         np.testing.assert_array_equal(det.class_id, class_ids.astype(int))
         assert det.mask is None
@@ -389,6 +596,7 @@ class TestFromMMDetection:
         det = Detections.from_mmdetection(result)
 
         np.testing.assert_allclose(det.xyxy, xyxy)
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, scores)
         np.testing.assert_array_equal(det.class_id, labels.astype(int))
         assert det.mask is None
@@ -473,6 +681,7 @@ class TestFromPaddleDet:
 
         assert len(det) == expected_len
         np.testing.assert_allclose(det.xyxy, bbox_array[:, 2:6])
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, bbox_array[:, 1])
         np.testing.assert_array_equal(det.class_id, bbox_array[:, 0].astype(int))
 
@@ -523,13 +732,14 @@ class TestFromDeepSparse:
         labels: np.ndarray,
         expected_len: int,
     ) -> None:
-        """boxes[0], scores[0], labels[0] are extracted into Detections fields."""
+        """Boxes[0], scores[0], labels[0] are extracted into Detections fields."""
         result = _FakeDeepSparseResults(boxes=[boxes], scores=[scores], labels=[labels])
 
         det = Detections.from_deepsparse(result)
 
         assert len(det) == expected_len
         np.testing.assert_allclose(det.xyxy, boxes)
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, scores)
         np.testing.assert_array_equal(det.class_id, labels.astype(int))
 
@@ -581,6 +791,7 @@ class TestFromEasyOCR:
         det = Detections.from_easyocr(results)
 
         assert len(det) == 1
+        assert det.confidence is not None
         assert float(det.confidence[0]) == pytest.approx(0.0)
 
     def test_preserves_oriented_corners_in_data(self) -> None:
@@ -591,10 +802,12 @@ class TestFromEasyOCR:
         det = Detections.from_easyocr(results)
 
         assert ORIENTED_BOX_COORDINATES in det.data
-        np.testing.assert_allclose(det.data[ORIENTED_BOX_COORDINATES], np.array([bbox]))
+        np.testing.assert_allclose(
+            np.asarray(det.data[ORIENTED_BOX_COORDINATES]), np.array([bbox])
+        )
 
     def test_detail_zero_results_raise_clear_error(self) -> None:
-        """detail=0 EasyOCR results must fail with a descriptive ValueError."""
+        """Detail=0 EasyOCR results must fail with a descriptive ValueError."""
         with pytest.raises(ValueError, match="detail=1"):
             Detections.from_easyocr(["text"])
 
@@ -605,13 +818,15 @@ class TestFromEasyOCR:
 
 
 def _make_azure_result(
-    detections: list[dict],
-) -> dict:
+    detections: list[dict[str, Any]],
+) -> dict[str, Any]:
     """Build a minimal Azure Image Analysis response dict."""
     return {"objectsResult": {"values": detections}}
 
 
-def _make_azure_detection(x: int, y: int, w: int, h: int, tags: list[dict]) -> dict:
+def _make_azure_detection(
+    x: int, y: int, w: int, h: int, tags: list[dict[str, Any]]
+) -> dict[str, Any]:
     """Build one Azure detection entry."""
     return {
         "boundingBox": {"x": x, "y": y, "w": w, "h": h},
@@ -640,6 +855,7 @@ class TestFromAzureAnalyzeImage:
         assert len(det) == 2
         # cat gets id=0 (first seen), dog gets id=1
         np.testing.assert_array_equal(det.class_id, [0, 1])
+        assert det.confidence is not None
         np.testing.assert_allclose(det.confidence, [0.9, 0.7])
         np.testing.assert_allclose(det.xyxy[0], [0, 0, 10, 10])
 
@@ -664,6 +880,8 @@ class TestFromAzureAnalyzeImage:
         det = Detections.from_azure_analyze_image(result, class_map=class_map)
 
         assert len(det) == 1
+        assert det.class_id is not None
+        assert det.confidence is not None
         assert int(det.class_id[0]) == 5
         np.testing.assert_allclose(det.confidence, [0.9])
 
@@ -714,6 +932,42 @@ class TestFromAzureAnalyzeImage:
 class TestFromNCNN:
     """from_ncnn converts ncnn rect objects (xywh) to xyxy Detections."""
 
+    @pytest.mark.parametrize(
+        "scalar_type",
+        [
+            pytest.param(float, id="python-float"),
+            pytest.param(int, id="python-int"),
+            pytest.param(np.float32, id="numpy-float32"),
+            pytest.param(np.float64, id="numpy-float64"),
+            pytest.param(np.int32, id="numpy-int32"),
+        ],
+    )
+    def test_accepts_python_and_numpy_coordinates(
+        self, scalar_type: Callable[[int], Any]
+    ) -> None:
+        """Convert numeric rect fields without requiring NumPy scalar methods."""
+        objects = [
+            SimpleNamespace(
+                rect=SimpleNamespace(
+                    x=scalar_type(10),
+                    y=scalar_type(-20),
+                    w=scalar_type(30),
+                    h=scalar_type(40),
+                ),
+                prob=0.9,
+                label=2,
+            )
+        ]
+
+        detections = Detections.from_ncnn(objects)
+
+        np.testing.assert_array_equal(detections.xyxy, [[10, -20, 40, 20]])
+        assert detections.xyxy.dtype == np.float32
+        assert detections.confidence is not None
+        assert detections.class_id is not None
+        np.testing.assert_allclose(detections.confidence, [0.9])
+        np.testing.assert_array_equal(detections.class_id, [2])
+
     def test_empty_objects_return_empty_detections(self) -> None:
         """Empty object list yields zero-length Detections."""
         det = Detections.from_ncnn([])
@@ -738,8 +992,10 @@ class TestFromNCNN:
             ),
         ],
     )
-    def test_maps_xywh_rect_to_xyxy(self, objects: list, expected_len: int) -> None:
-        """rect xywh converts to xyxy; prob and label map to confidence/class_id."""
+    def test_maps_xywh_rect_to_xyxy(
+        self, objects: list[_FakeNCNNObject], expected_len: int
+    ) -> None:
+        """Rect xywh converts to xyxy; prob and label map to confidence/class_id."""
         det = Detections.from_ncnn(objects)
 
         assert len(det) == expected_len
@@ -748,46 +1004,7 @@ class TestFromNCNN:
         expected_y2 = first.rect.y + first.rect.h
         np.testing.assert_allclose(det.xyxy[0, 2], expected_x2)
         np.testing.assert_allclose(det.xyxy[0, 3], expected_y2)
+        assert det.confidence is not None
+        assert det.class_id is not None
         assert float(det.confidence[0]) == pytest.approx(first.prob)
         assert int(det.class_id[0]) == first.label
-
-
-# ---------------------------------------------------------------------------
-# from_lmm end-to-end
-# ---------------------------------------------------------------------------
-
-
-class TestFromLMMEndToEnd:
-    """from_lmm end-to-end: deprecated dispatcher produces correct Detections."""
-
-    def test_paligemma_result_produces_correct_xyxy(self) -> None:
-        """PaliGemma loc-token string is correctly parsed through the legacy API."""
-        result = "<loc0256><loc0256><loc0768><loc0768> cat"
-
-        with pytest.warns(SupervisionWarnings):
-            det = Detections.from_lmm(
-                LMM.PALIGEMMA,
-                result,
-                resolution_wh=(1000, 1000),
-                classes=["cat"],
-            )
-
-        assert len(det) == 1
-        np.testing.assert_allclose(det.xyxy, [[250.0, 250.0, 750.0, 750.0]])
-        assert int(det.class_id[0]) == 0
-
-    def test_string_lmm_name_is_accepted_and_dispatches(self) -> None:
-        """Passing LMM name as lowercase string works identically to the enum."""
-        with pytest.warns(SupervisionWarnings):
-            det = Detections.from_lmm(
-                "paligemma",
-                "",
-                resolution_wh=(1000, 1000),
-            )
-
-        assert len(det) == 0
-
-
-def test_lmm_values_are_subset_of_vlm_values() -> None:
-    """Every LMM value exists in VLM — required for VLM(lmm.value) to succeed."""
-    assert {m.value for m in LMM} <= {m.value for m in VLM}

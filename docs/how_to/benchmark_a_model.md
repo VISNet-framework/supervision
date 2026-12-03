@@ -151,33 +151,9 @@ At this stage, you should have:
 
 With these ready, we can now run the model and obtain predictions. We'll use `supervision` to create a dataset iterator, and then run the model on each image.
 
-=== "RF-DETR"
-
-    ```python
-    import supervision as sv
-
-    test_set = sv.DetectionDataset.from_yolo(
-        images_directory_path=f"{dataset.location}/test/images",
-        annotations_directory_path=f"{dataset.location}/test/labels",
-        data_yaml_path=f"{dataset.location}/data.yaml",
-    )
-
-    image_paths = []
-    predictions_list = []
-    targets_list = []
-
-    for image_path, image, label in test_set:
-        predictions = model.predict(image[:, :, ::-1])
-
-        image_paths.append(image_path)
-        predictions_list.append(predictions)
-        targets_list.append(label)
-    ```
-
 === "Inference"
 
     ```python
-    import numpy as np
     import supervision as sv
 
     test_set = sv.DetectionDataset.from_yolo(
@@ -251,44 +227,9 @@ def remap_classes(
 
 Let's also remove the predictions that are not in the dataset classes.
 
-=== "RF-DETR"
-
-    Dataset class names and IDs can be found in the `data.yaml` file, or by printing `dataset.classes`. RF-DETR ships with COCO class configuration, matching the mapping used below. Filter the remapped class IDs rather than model-generated class names so the benchmark remains compatible with RF-DETR versions whose sparse COCO name lookup differs.
-
-    ```python
-    import numpy as np
-    import supervision as sv
-
-    test_set = sv.DetectionDataset.from_yolo(
-        images_directory_path=f"{dataset.location}/test/images",
-        annotations_directory_path=f"{dataset.location}/test/labels",
-        data_yaml_path=f"{dataset.location}/data.yaml",
-    )
-
-    image_paths = []
-    predictions_list = []
-    targets_list = []
-
-    for image_path, image, label in test_set:
-        predictions = model.predict(image[:, :, ::-1])
-
-        remap_classes(
-            detections=predictions,
-            class_ids_from_to={18: 0},
-            class_names_from_to={"dog": "Corgi"},
-        )
-        predictions = predictions[
-            np.isin(predictions.class_id, np.arange(len(test_set.classes)))
-        ]
-
-        image_paths.append(image_path)
-        predictions_list.append(predictions)
-        targets_list.append(label)
-    ```
-
 === "Inference"
 
-    Dataset class names and IDs can be found in the `data.yaml` file, or by printing `dataset.classes`.
+    Loaded class IDs are positions in `dataset.classes`, so map predictions to those positions. They match the `data.yaml` keys only when `names` starts at 0 without gaps; for a dict such as `{1: cat, 2: dog}`, print `dataset.classes` to see the order.
 
     ```python
     import supervision as sv
@@ -321,7 +262,7 @@ Let's also remove the predictions that are not in the dataset classes.
 
 === "Ultralytics"
 
-    Dataset class names and IDs can be found in the `data.yaml` file, or by printing `dataset.classes`.
+    Loaded class IDs are positions in `dataset.classes`, so map predictions to those positions. They match the `data.yaml` keys only when `names` starts at 0 without gaps; for a dict such as `{1: cat, 2: dog}`, print `dataset.classes` to see the order.
 
     Each model will have a different class mapping, so make sure to check the model's documentation. In this case, the model was trained on the COCO dataset, with a class configuration found [here](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/coco8.yaml).
 

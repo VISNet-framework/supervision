@@ -1,14 +1,16 @@
 from typing import Any
 
 import numpy as np
-from deprecate import deprecated, void  # type: ignore[import-untyped,unused-ignore]
 
 from supervision.detection.compact_mask import CompactMask
 from supervision.utils.internal import warn_deprecated
 
 
 def _validate_xyxy(xyxy: Any) -> None:
-    """Validate that xyxy is a 2D np.ndarray with shape (N, 4).
+    """Validate the shape and finite numeric values of xyxy coordinates.
+
+    Raises ``ValueError`` when ``xyxy`` is not a two-dimensional array shaped
+    ``(N, 4)`` or contains a non-finite or unsupported coordinate value.
 
     ```pycon
     >>> _validate_xyxy(np.array([[0, 0, 1, 1], [1, 1, 2, 2]]))
@@ -24,14 +26,17 @@ def _validate_xyxy(xyxy: Any) -> None:
             f"{actual_shape}"
         )
 
+    try:
+        contains_only_finite_values = np.isfinite(xyxy).all()
+    except TypeError as error:
+        raise ValueError(
+            "xyxy must contain only finite numeric values (no NaN or inf)."
+        ) from error
 
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_xyxy,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_xyxy(xyxy: Any) -> None:
-    void(xyxy)
+    if not contains_only_finite_values:
+        raise ValueError(
+            "xyxy must contain only finite numeric values (no NaN or inf)."
+        )
 
 
 def _validate_mask(mask: Any, n: int) -> None:
@@ -72,15 +77,6 @@ def _validate_mask(mask: Any, n: int) -> None:
         )
 
 
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_mask,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_mask(mask: Any, n: int) -> None:
-    void(mask, n)
-
-
 def _validate_class_id(class_id: Any, n: int) -> None:
     expected_shape = f"({n},)"
     actual_shape = str(getattr(class_id, "shape", None))
@@ -92,15 +88,6 @@ def _validate_class_id(class_id: Any, n: int) -> None:
             f"class_id must be a 1D np.ndarray with shape {expected_shape}, but got "
             f"shape {actual_shape}"
         )
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_class_id,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_class_id(class_id: Any, n: int) -> None:
-    void(class_id, n)
 
 
 def _validate_confidence(confidence: Any, n: int) -> None:
@@ -115,15 +102,6 @@ def _validate_confidence(confidence: Any, n: int) -> None:
             f"confidence must be a 1D np.ndarray with shape {expected_shape}, but got "
             f"shape {actual_shape}"
         )
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_confidence,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_confidence(confidence: Any, n: int) -> None:
-    void(confidence, n)
 
 
 def _validate_keypoint_confidence(confidence: Any, n: int, m: int) -> None:
@@ -148,24 +126,6 @@ def _validate_keypoint_confidence(confidence: Any, n: int, m: int) -> None:
             )
 
 
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_keypoint_confidence,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_key_point_confidence(confidence: Any, n: int, m: int) -> None:
-    void(confidence, n, m)
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_keypoint_confidence,
-    deprecated_in="0.27.0",
-    remove_in="0.31.0",
-)
-def validate_keypoint_confidence(confidence: Any, n: int, m: int) -> None:
-    void(confidence, n, m)
-
-
 def _validate_tracker_id(tracker_id: Any, n: int) -> None:
     expected_shape = f"({n},)"
     actual_shape = str(getattr(tracker_id, "shape", None))
@@ -177,15 +137,6 @@ def _validate_tracker_id(tracker_id: Any, n: int) -> None:
             f"tracker_id must be a 1D np.ndarray with shape {expected_shape}, but got "
             f"shape {actual_shape}"
         )
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_tracker_id,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_tracker_id(tracker_id: Any, n: int) -> None:
-    void(tracker_id, n)
 
 
 def _validate_data(data: dict[str, Any], n: int) -> None:
@@ -204,15 +155,6 @@ def _validate_data(data: dict[str, Any], n: int) -> None:
             raise ValueError(f"Value for key '{key}' must be a list or np.ndarray")
 
 
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_data,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_data(data: dict[str, Any], n: int) -> None:
-    void(data, n)
-
-
 def _validate_xy(xy: Any, n: int, m: int) -> None:
     expected_shape = f"({n}, {m}, 2) or ({n}, {m}, 3)"
     actual_shape = str(getattr(xy, "shape", None))
@@ -222,15 +164,6 @@ def _validate_xy(xy: Any, n: int, m: int) -> None:
             f"xy must be a 3D np.ndarray with shape {expected_shape}, but got shape "
             f"{actual_shape}"
         )
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_xy,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_xy(xy: Any, n: int, m: int) -> None:
-    void(xy, n, m)
 
 
 def _validate_visible(visible: Any, n: int, m: int) -> None:
@@ -273,22 +206,6 @@ def _validate_detections_fields(
     _validate_data(data, n)
 
 
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_detections_fields,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_detections_fields(
-    xyxy: Any,
-    mask: Any,
-    class_id: Any,
-    confidence: Any,
-    tracker_id: Any,
-    data: dict[str, Any],
-) -> None:
-    void(xyxy, mask, class_id, confidence, tracker_id, data)
-
-
 def _validate_keypoints_fields(
     xy: Any,
     class_id: Any,
@@ -309,55 +226,22 @@ def _validate_keypoints_fields(
         _validate_data(data, n)
 
 
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_keypoints_fields,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_key_points_fields(
-    xy: Any, class_id: Any, confidence: Any, data: dict[str, Any]
-) -> None:
-    void(xy, class_id, confidence, data)
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_keypoints_fields,
-    deprecated_in="0.27.0",
-    remove_in="0.31.0",
-)
-def validate_keypoints_fields(
-    xy: Any, class_id: Any, confidence: Any, data: dict[str, Any]
-) -> None:
-    void(xy, class_id, confidence, data)
-
-
 def _validate_resolution(resolution: Any) -> tuple[int, int]:
     if not (isinstance(resolution, tuple) and len(resolution) == 2):
-        raise ValueError(
-            f"""
+        message = f"""
             resolution must be a tuple of two integers, got
             {type(resolution)} with value {resolution}
             """
-        )
+        raise ValueError(message)
     w, h = resolution
     if not (isinstance(w, int) and isinstance(h, int)):
-        raise ValueError(
-            f"""
+        message = f"""
             Both elements in resolution must be integers.
             Got types ({type(w)}, {type(h)})
             """
-        )
+        raise ValueError(message)
     if w <= 0 or h <= 0:
         raise ValueError(
             f"Both dimensions in resolution must be positive. Got ({w}, {h})."
         )
     return w, h
-
-
-@deprecated(  # type: ignore[untyped-decorator]
-    target=_validate_resolution,
-    deprecated_in="0.29.0",
-    remove_in="0.32.0",
-)
-def validate_resolution(resolution: Any) -> tuple[int, int]:
-    return void(resolution)  # type: ignore[no-any-return]

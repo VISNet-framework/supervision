@@ -1,3 +1,5 @@
+import re
+from contextlib import AbstractContextManager
 from contextlib import ExitStack as DoesNotRaise
 from typing import cast
 
@@ -7,13 +9,16 @@ import pytest
 from supervision.annotators.utils import (
     ColorLookup,
     Trace,
+    _resolve_annotator_color,
+    _resolve_color_idx,
+    _resolve_detection_color,
+    _resolve_detection_color_idx,
     get_labels_text,
     hex_to_rgba,
     is_valid_hex,
-    resolve_color,
-    resolve_color_idx,
     resolve_text_background_xyxy,
     rgba_to_hex,
+    snap_boxes,
     wrap_text,
 )
 from supervision.detection.core import Detections
@@ -81,7 +86,17 @@ from tests.helpers import _create_detections
             0,
             ColorLookup.CLASS,
             None,
-            pytest.raises(ValueError, match="resolve color by class"),
+            pytest.raises(
+                ValueError,
+                match="^"
+                + re.escape(
+                    "Could not resolve color by class because "
+                    "Detections do not have class_id. If using an annotator, "
+                    "try setting color_lookup to sv.ColorLookup.INDEX or "
+                    "sv.ColorLookup.TRACK."
+                )
+                + "$",
+            ),
         ),  # multiple detections; class lookup; no class_id
         (
             _create_detections(xyxy=[[10, 10, 20, 20], [20, 20, 30, 30]]),
@@ -111,10 +126,11 @@ def test_resolve_color_idx(
     detection_idx: int,
     color_lookup: ColorLookup | np.ndarray,
     expected_result: int | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
+    """Detection resolver maps each lookup to its palette index or raises."""
     with exception:
-        result = resolve_color_idx(
+        result = _resolve_detection_color_idx(
             detections=detections,
             detection_idx=detection_idx,
             color_lookup=color_lookup,
@@ -122,12 +138,110 @@ def test_resolve_color_idx(
         assert result == expected_result
 
 
+_CLASS_IDS = np.array([5, 3, 7])
+_TRACKER_IDS = np.array([2, 6, 4])
+
+
+_DEFAULT_FIELDS: dict[str, object] = {
+    "count": 3,
+    "class_id": _CLASS_IDS,
+    "tracker_id": _TRACKER_IDS,
+}
+
+
+@pytest.mark.parametrize(
+    ("instance_idx", "color_lookup", "fields", "expected_result"),
+    [
+        pytest.param(0, ColorLookup.INDEX, {}, 0, id="index-first"),
+        pytest.param(1, ColorLookup.INDEX, {}, 1, id="index-second"),
+        pytest.param(0, ColorLookup.CLASS, {}, 5, id="class-first"),
+        pytest.param(1, ColorLookup.CLASS, {}, 3, id="class-second"),
+        pytest.param(0, ColorLookup.TRACK, {}, 2, id="track-first"),
+        pytest.param(1, ColorLookup.TRACK, {}, 6, id="track-second"),
+        pytest.param(0, ColorLookup.KEYPOINT, {"keypoint_idx": 4}, 4, id="keypoint"),
+    ],
+)
+def test_resolve_color_idx_from_fields(
+    instance_idx: int,
+    color_lookup: ColorLookup,
+    fields: dict[str, object],
+    expected_result: int,
+) -> None:
+    """Field-level resolver maps each lookup to its palette index.
+
+    Rows override only the fields that differ from `_DEFAULT_FIELDS`.
+    """
+    result = _resolve_color_idx(
+        instance_idx=instance_idx,
+        color_lookup=color_lookup,
+        **{**_DEFAULT_FIELDS, **fields},  # type: ignore[arg-type]
+    )
+
+    assert result == expected_result
+
+
+@pytest.mark.parametrize(
+    ("instance_idx", "color_lookup", "fields", "error_type", "message"),
+    [
+        pytest.param(
+            3,
+            ColorLookup.INDEX,
+            {},
+            ValueError,
+            "Instance index 3 is out of bounds for length 3",
+            id="out-of-bounds",
+        ),
+        pytest.param(
+            0,
+            ColorLookup.CLASS,
+            {"class_id": None},
+            ValueError,
+            "Could not resolve color by class because class_id is not available",
+            id="class-no-class-id",
+        ),
+        pytest.param(
+            0,
+            ColorLookup.TRACK,
+            {"tracker_id": None},
+            ValueError,
+            "Could not resolve color by track because tracker_id is not available",
+            id="track-no-tracker-id",
+        ),
+        pytest.param(
+            0,
+            ColorLookup.KEYPOINT,
+            {},
+            ValueError,
+            "ColorLookup.KEYPOINT is only valid for keypoint annotators",
+            id="keypoint-no-keypoint-idx",
+        ),
+    ],
+)
+def test_resolve_color_idx_from_fields_raises(
+    instance_idx: int,
+    color_lookup: ColorLookup,
+    fields: dict[str, object],
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    """Field-level resolver rejects unusable input with a specific message.
+
+    Rows override only the fields that differ from `_DEFAULT_FIELDS`.
+    """
+    with pytest.raises(error_type, match=message):
+        _resolve_color_idx(
+            instance_idx=instance_idx,
+            color_lookup=color_lookup,
+            **{**_DEFAULT_FIELDS, **fields},  # type: ignore[arg-type]
+        )
+
+
 def test_resolve_color_accepts_negative_class_id() -> None:
     """Negative class ids map deterministically instead of aborting annotation."""
     detections = _create_detections(xyxy=[[0, 0, 10, 10]], class_id=[-1])
     palette = ColorPalette.from_hex(["#ff0000", "#00ff00", "#0000ff"])
 
-    result = resolve_color(
+    result = _resolve_detection_color(
         color=palette,
         detections=detections,
         detection_idx=0,
@@ -139,11 +253,13 @@ def test_resolve_color_accepts_negative_class_id() -> None:
 
 def test_resolve_color_accepts_palette_from_src_namespace() -> None:
     """Palette instances imported through src.supervision still resolve by index."""
-    from src.supervision.draw.color import ColorPalette as SrcColorPalette
+    from importlib import import_module
+
+    SrcColorPalette = import_module("src.supervision.draw.color").ColorPalette
 
     detections = _create_detections(xyxy=[[0, 0, 10, 10]], class_id=[0])
 
-    result = resolve_color(
+    result = _resolve_detection_color(
         color=SrcColorPalette.DEFAULT,
         detections=detections,
         detection_idx=0,
@@ -151,6 +267,24 @@ def test_resolve_color_accepts_palette_from_src_namespace() -> None:
     )
 
     assert result.as_bgr() == (251, 81, 163)
+
+
+def test_detection_annotator_color_rejects_keypoint_lookup() -> None:
+    """Detection annotators reject the keypoint-only lookup and list valid ones."""
+    detections = _create_detections(xyxy=[[0, 0, 10, 10]], class_id=[0])
+    expected_message = (
+        "ColorLookup.KEYPOINT is only valid for keypoint annotators; "
+        "supported lookups for detection annotators: INDEX, CLASS, TRACK."
+    )
+
+    with pytest.raises(ValueError, match=f"^{re.escape(expected_message)}$"):
+        _resolve_annotator_color(
+            color=Color.RED,
+            detections=detections,
+            detection_idx=0,
+            color_lookup=ColorLookup.CLASS,
+            custom_color_lookup=ColorLookup.KEYPOINT,
+        )
 
 
 @pytest.mark.parametrize(
@@ -162,6 +296,11 @@ def test_resolve_color_accepts_palette_from_src_namespace() -> None:
         (12345, None, ["12345"], DoesNotRaise()),  # plain integer
         (-6789, None, ["-6789"], DoesNotRaise()),  # negative integer
         (np.int64(1000), None, ["1000"], DoesNotRaise()),  # NumPy int64
+        pytest.param(0, None, ["0"], DoesNotRaise(), id="integer-zero"),
+        pytest.param(0, 10, ["0"], DoesNotRaise(), id="integer-zero-wrapped"),
+        pytest.param(np.int64(0), None, ["0"], DoesNotRaise(), id="numpy-int-zero"),
+        pytest.param(0.0, None, ["0.0"], DoesNotRaise(), id="float-zero"),
+        pytest.param(False, None, ["False"], DoesNotRaise(), id="boolean-false"),
         ([1, 2, 3], None, ["[1, 2, 3]"], DoesNotRaise()),  # list to string
         (
             "When you play the game of thrones, you win or you die.\nFear cuts deeper than swords.\nA mind needs books as a sword needs a whetstone.",  # noqa: E501
@@ -210,7 +349,7 @@ def test_wrap_text(
     text: object,
     max_line_length: int | None,
     expected_result: list[str],
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = wrap_text(text=text, max_line_length=max_line_length)
@@ -255,6 +394,10 @@ def test_trace_put_requires_tracker_id_before_mutation() -> None:
         ("00FF0080", (0, 255, 0, 128)),
         ("  #ff00ff80  ", (255, 0, 255, 128)),
         ("abcdef", (171, 205, 239, 255)),
+        pytest.param("#F0F", (255, 0, 255, 255), id="shorthand-rgb-prefixed"),
+        pytest.param("f0f", (255, 0, 255, 255), id="shorthand-rgb-no-prefix"),
+        pytest.param("#F0F8", (255, 0, 255, 136), id="shorthand-rgba-prefixed"),
+        pytest.param("  #fff  ", (255, 255, 255, 255), id="shorthand-rgb-whitespace"),
     ],
 )
 def test_hex_to_rgba_valid(
@@ -268,7 +411,9 @@ def test_hex_to_rgba_valid(
     [
         pytest.param("#FF00F", id="five-digits"),
         pytest.param("#GGHHII", id="non-hex-digits"),
-        pytest.param("#FFF", id="short-form"),
+        pytest.param("#FF", id="two-digits"),
+        pytest.param("#GGG", id="short-form-non-hex-digits"),
+        pytest.param("##FFF", id="short-form-multiple-prefixes"),
         pytest.param("1234567", id="seven-digits"),
         pytest.param("##000000", id="multiple-prefixes"),
     ],
@@ -377,7 +522,7 @@ class TestGetLabelsText:
         assert get_labels_text(detections, custom) is custom
 
     def test_uses_class_name_data_field_with_non_str_dtype(self) -> None:
-        """str() coercion is load-bearing when class_name holds a non-str dtype."""
+        """Str() coercion is load-bearing when class_name holds a non-str dtype."""
         detections = _create_detections(
             xyxy=[[0, 0, 1, 1], [1, 1, 2, 2]],
             class_id=[0, 1],
@@ -413,3 +558,155 @@ class TestGetLabelsText:
 
         with pytest.raises(ValueError, match="class_id"):
             get_labels_text(detections, None)
+
+
+class TestTraceEmptyFrames:
+    """Tests for Trace.put on frames that contain no detections."""
+
+    def test_empty_detections_without_tracker_id_are_accepted(self) -> None:
+        """A frame that detected nothing has no tracker ids to require."""
+        trace = Trace()
+
+        trace.put(Detections.empty())
+
+        assert len(trace.xy) == 0
+        assert len(trace.tracker_id) == 0
+
+    def test_empty_detections_advance_the_frame_counter(self) -> None:
+        """An empty frame is still an elapsed frame for the max_size window."""
+        trace = Trace()
+
+        trace.put(Detections.empty())
+
+        assert trace.current_frame_id == 1
+
+    def test_track_reappearing_after_a_long_gap_drops_its_stale_trail(self) -> None:
+        """A history that fills max_size is pruned by elapsed frames on reappearance."""
+        trace = Trace(max_size=3)
+        for x in (10, 20, 30):
+            trace.put(
+                _create_detections(
+                    xyxy=[[x, 0, x + 5, 5]], class_id=[0], tracker_id=[1]
+                )
+            )
+        for _ in range(5):
+            trace.put(Detections.empty())
+
+        trace.put(
+            _create_detections(xyxy=[[90, 0, 95, 5]], class_id=[0], tracker_id=[1])
+        )
+
+        assert np.array_equal(trace.get(tracker_id=1), np.array([[92.5, 2.5]]))
+
+    def test_track_reappearing_with_an_under_filled_history_keeps_its_trail(
+        self,
+    ) -> None:
+        """Below max_size stored frames the prune gate stays shut on reappearance."""
+        trace = Trace(max_size=5)
+        for x in (10, 20):
+            trace.put(
+                _create_detections(
+                    xyxy=[[x, 0, x + 5, 5]], class_id=[0], tracker_id=[1]
+                )
+            )
+        for _ in range(20):
+            trace.put(Detections.empty())
+
+        trace.put(
+            _create_detections(xyxy=[[90, 0, 95, 5]], class_id=[0], tracker_id=[1])
+        )
+
+        assert np.array_equal(
+            trace.get(tracker_id=1),
+            np.array([[12.5, 2.5], [22.5, 2.5], [92.5, 2.5]]),
+        )
+
+    def test_center_of_mass_anchor_accepts_an_empty_first_frame(self) -> None:
+        """An empty batch never reaches the mask-requiring anchor lookup.
+
+        `Position.CENTER_OF_MASS` normally demands a detection mask, but an empty batch
+        is short-circuited before `get_anchors_coordinates` is called, so it must not
+        raise even though it carries no mask.
+        """
+        trace = Trace(anchor=Position.CENTER_OF_MASS)
+
+        trace.put(Detections.empty())
+
+        assert len(trace.xy) == 0
+        assert trace.current_frame_id == 1
+
+    def test_center_of_mass_anchor_records_masked_batch_after_empty_frame(
+        self,
+    ) -> None:
+        """A populated, masked frame after an empty one still records an anchor."""
+        trace = Trace(anchor=Position.CENTER_OF_MASS)
+        trace.put(Detections.empty())
+        mask = np.zeros((1, 100, 100), dtype=bool)
+        mask[0, 40:60, 30:70] = True
+        detections = _create_detections(
+            xyxy=[[30, 40, 70, 60]],
+            mask=list(mask),
+            class_id=[0],
+            tracker_id=[1],
+        )
+
+        trace.put(detections)
+
+        assert trace.xy.shape == (1, 2)
+
+    def test_center_of_mass_anchor_still_requires_mask_on_populated_batch(
+        self,
+    ) -> None:
+        """A populated, maskless batch still raises for `CENTER_OF_MASS`.
+
+        The empty-batch short-circuit must not swallow the mask requirement for frames
+        that actually carry detections.
+        """
+        trace = Trace(anchor=Position.CENTER_OF_MASS)
+        trace.put(Detections.empty())
+        detections = _create_detections(
+            xyxy=[[30, 40, 70, 60]], class_id=[0], tracker_id=[1]
+        )
+
+        with pytest.raises(ValueError, match="without a detection mask"):
+            trace.put(detections)
+
+
+class TestSnapBoxes:
+    """Tests for `snap_boxes`, which moves label boxes into the frame."""
+
+    @pytest.mark.parametrize(
+        ("xyxy", "expected"),
+        [
+            pytest.param(
+                [-10, 10, 30, 50], [0, 10, 40, 50], id="off-left-edge-shifts-right"
+            ),
+            pytest.param(
+                [310, 200, 350, 250],
+                [280, 190, 320, 240],
+                id="off-right-and-bottom-edges-shift-in",
+            ),
+            pytest.param(
+                [-20, 10, 350, 50],
+                [0, 10, 370, 50],
+                id="wider-than-frame-from-outside-keeps-left-edge",
+            ),
+            pytest.param(
+                [10, 10, 400, 50],
+                [0, 10, 390, 50],
+                id="wider-than-frame-from-inside-keeps-left-edge",
+            ),
+            pytest.param(
+                [10, 10, 40, 300],
+                [10, 0, 40, 290],
+                id="taller-than-frame-from-inside-keeps-top-edge",
+            ),
+        ],
+    )
+    def test_snaps_box_into_frame_prioritizing_top_left(
+        self, xyxy: list[float], expected: list[float]
+    ) -> None:
+        """A box moves into the frame; one too large for it keeps its top-left."""
+        snapped = snap_boxes(np.array([xyxy], dtype=np.float32), (320, 240))
+
+        assert np.array_equal(snapped, np.array([expected], dtype=np.float32))

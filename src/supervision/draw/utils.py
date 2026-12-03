@@ -6,7 +6,96 @@ import numpy.typing as npt
 
 from supervision import _cv2 as cv2
 from supervision.draw.color import Color
-from supervision.geometry.core import Point, Rect
+from supervision.geometry.core import (
+    CoordinatesTransformation,
+    Point,
+    Rect,
+    _transform_points,
+)
+
+#: Largest absolute pixel coordinate a mapped point may have and still be drawn: it
+#: fits int32 for OpenCV and bounds OpenCV `fillPoly` work, which grows with the
+#: coordinate magnitude; the NumPy fallback clips shapes to the canvas.
+_MAX_DRAWING_COORDINATE = 2**20
+
+
+def _map_to_drawing_coordinates(
+    points: npt.NDArray[np.number],
+    coord_transform: CoordinatesTransformation,
+) -> npt.NDArray[np.float64] | None:
+    """Map reference-frame `(N, 2)` points into the current frame for drawing.
+
+    Returns the mapped points unrounded, or `None` when any of them is non-finite
+    or beyond `_MAX_DRAWING_COORDINATE`, so the caller skips the whole shape
+    instead of distorting it by dropping vertices. `points` is copied first, so a
+    transform that edits its input in place cannot change the zone.
+
+    Only those points are skipped. A homography can map points behind the camera
+    to finite but mirrored coordinates, for example when it clamps a tiny `w`
+    instead of returning NaN; this protocol cannot detect that, so a zone crossing
+    the horizon may be drawn folded.
+
+    Raises:
+        ValueError: If `coord_transform` does not return one point per input point.
+    """
+    points_copy = np.array(points, dtype=np.float64)
+    mapped = _transform_points(points_copy, coord_transform.abs_to_rel)
+    # Checked unrounded so rounding cannot pull an out-of-range point inside.
+    if not np.isfinite(mapped).all():
+        return None
+    if (np.abs(mapped) > _MAX_DRAWING_COORDINATE).any():
+        return None
+    return mapped
+
+
+def _color_for_scene(color: Color, scene: npt.NDArray[np.uint8]) -> tuple[int, ...]:
+    """Return `color` as the value OpenCV should draw on `scene`.
+
+    OpenCV fills the alpha a BGR color lacks with 0, so whatever it draws on a BGRA
+    scene, shaped ``(H, W, 4)``, becomes transparent. Such a scene takes the color with
+    an opaque alpha instead.
+    """
+    if scene.ndim == 3 and scene.shape[2] == 4:
+        return (*color.as_bgr(), 255)
+    return color.as_bgr()
+
+
+def _has_transparency(scene: npt.NDArray[np.uint8]) -> bool:
+    """Return whether `scene` is BGRA with at least one pixel that is not opaque."""
+    return scene.ndim == 3 and scene.shape[2] == 4 and bool(scene[..., 3].min() < 255)
+
+
+def _fill_over_bgra(
+    scene: npt.NDArray[np.uint8],
+    coverage: npt.NDArray[np.uint8],
+    color: Color,
+    opacity: float,
+) -> None:
+    """Blend `color` into the pixels of a BGRA `scene` that `coverage` marks.
+
+    Blending the four channels like colors darkens a fill on a transparent pixel,
+    because the hidden color under it is mixed in. The fill is composited over the
+    scene's alpha instead, in place, and only inside the box the shape covers.
+
+    Args:
+        scene: BGRA scene of shape `(H, W, 4)`.
+        coverage: Mask of shape `(H, W)`, non-zero where the shape is.
+        color: The fill color.
+        opacity: The fill opacity in `[0, 1]`.
+    """
+    rows = np.flatnonzero(coverage.any(axis=1))
+    columns = np.flatnonzero(coverage.any(axis=0))
+    if rows.size == 0:
+        return
+    box = np.s_[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1]
+    region = scene[box]
+    covered = coverage[box] > 0
+    composited = _composite_over_bgra(
+        region,
+        np.full((*covered.shape, 3), color.as_bgr(), dtype=np.float32),
+        np.where(covered[..., np.newaxis], np.float32(opacity), np.float32(0)),
+    )
+    region[covered] = composited[covered]
 
 
 def draw_line(
@@ -16,8 +105,7 @@ def draw_line(
     color: Color = Color.ROBOFLOW,
     thickness: int = 2,
 ) -> npt.NDArray[np.uint8]:
-    """
-    Draws a line on a given scene.
+    """Draws a line on a given scene.
 
     Args:
         scene: The scene on which the line will be drawn
@@ -48,7 +136,7 @@ def draw_line(
         scene,
         start.as_xy_int_tuple(),
         end.as_xy_int_tuple(),
-        color.as_bgr(),
+        _color_for_scene(color, scene),
         thickness=thickness,
     )
     return scene
@@ -60,8 +148,7 @@ def draw_rectangle(
     color: Color = Color.ROBOFLOW,
     thickness: int = 2,
 ) -> npt.NDArray[np.uint8]:
-    """
-    Draws a rectangle on an image.
+    """Draws a rectangle on an image.
 
     Args:
         scene: The scene on which the rectangle will be drawn
@@ -90,7 +177,7 @@ def draw_rectangle(
         scene,
         rect.top_left.as_xy_int_tuple(),
         rect.bottom_right.as_xy_int_tuple(),
-        color.as_bgr(),
+        _color_for_scene(color, scene),
         thickness=thickness,
     )
     return scene
@@ -102,8 +189,7 @@ def draw_filled_rectangle(
     color: Color = Color.ROBOFLOW,
     opacity: float = 1,
 ) -> npt.NDArray[np.uint8]:
-    """
-    Draws a filled rectangle on an image.
+    """Draws a filled rectangle on an image.
 
     Args:
         scene: The scene on which the rectangle will be drawn
@@ -128,21 +214,35 @@ def draw_filled_rectangle(
 
         ```
     """
+    if scene.size == 0:
+        # A zero-size scene has no pixel to fill, and the transparency check
+        # below cannot reduce its empty alpha plane, so return it as it is.
+        return scene
     if opacity == 1:
         cv2.rectangle(
             scene,
             rect.top_left.as_xy_int_tuple(),
             rect.bottom_right.as_xy_int_tuple(),
-            color.as_bgr(),
+            _color_for_scene(color, scene),
             -1,
         )
+    elif _has_transparency(scene):
+        coverage = np.zeros(scene.shape[:2], dtype=np.uint8)
+        cv2.rectangle(
+            coverage,
+            rect.top_left.as_xy_int_tuple(),
+            rect.bottom_right.as_xy_int_tuple(),
+            (255,),
+            -1,
+        )
+        _fill_over_bgra(scene, coverage, color, opacity)
     else:
         scene_with_annotations = scene.copy()
         cv2.rectangle(
             scene_with_annotations,
             rect.top_left.as_xy_int_tuple(),
             rect.bottom_right.as_xy_int_tuple(),
-            color.as_bgr(),
+            _color_for_scene(color, scene),
             -1,
         )
         cv2.addWeighted(
@@ -158,8 +258,7 @@ def draw_rounded_rectangle(
     color: Color,
     border_radius: int,
 ) -> npt.NDArray[np.uint8]:
-    """
-    Draws a rounded rectangle on an image.
+    """Draws a rounded rectangle on an image.
 
     Args:
         scene: The image on which the rounded rectangle will be drawn.
@@ -199,7 +298,7 @@ def draw_rounded_rectangle(
             img=scene,
             pt1=(x1, y1),
             pt2=(x2, y2),
-            color=color.as_bgr(),
+            color=_color_for_scene(color, scene),
             thickness=-1,
         )
         return scene
@@ -220,7 +319,7 @@ def draw_rounded_rectangle(
             img=scene,
             pt1=coordinates[0],
             pt2=coordinates[1],
-            color=color.as_bgr(),
+            color=_color_for_scene(color, scene),
             thickness=-1,
         )
     for center in circle_centers:
@@ -228,7 +327,7 @@ def draw_rounded_rectangle(
             img=scene,
             center=center,
             radius=border_radius,
-            color=color.as_bgr(),
+            color=_color_for_scene(color, scene),
             thickness=-1,
         )
     return scene
@@ -265,7 +364,11 @@ def draw_polygon(
         ```
     """
     cv2.polylines(
-        scene, [polygon], isClosed=True, color=color.as_bgr(), thickness=thickness
+        scene,
+        [polygon],
+        isClosed=True,
+        color=_color_for_scene(color, scene),
+        thickness=thickness,
     )
     return scene
 
@@ -300,11 +403,21 @@ def draw_filled_polygon(
 
         ```
     """
+    if scene.size == 0:
+        # A zero-size scene has no pixel to fill, and the transparency check
+        # below cannot reduce its empty alpha plane, so return it as it is.
+        return scene
     if opacity == 1:
-        cv2.fillPoly(scene, [polygon], color=color.as_bgr())
+        cv2.fillPoly(scene, [polygon], color=_color_for_scene(color, scene))
+    elif _has_transparency(scene):
+        coverage = np.zeros(scene.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(coverage, [polygon], color=(255,))
+        _fill_over_bgra(scene, coverage, color, opacity)
     else:
         scene_with_annotations = scene.copy()
-        cv2.fillPoly(scene_with_annotations, [polygon], color=color.as_bgr())
+        cv2.fillPoly(
+            scene_with_annotations, [polygon], color=_color_for_scene(color, scene)
+        )
         cv2.addWeighted(
             scene_with_annotations, opacity, scene, 1 - opacity, gamma=0, dst=scene
         )
@@ -323,8 +436,7 @@ def draw_text(
     text_font: int = cv2.FONT_HERSHEY_SIMPLEX,
     background_color: Color | None = None,
 ) -> npt.NDArray[np.uint8]:
-    """
-    Draw text with background on a scene.
+    """Draw text with background on a scene.
 
     Args:
         scene: A numpy ndarray representing the image, typically of shape
@@ -382,10 +494,54 @@ def draw_text(
             scene=scene, rect=text_rect, color=background_color
         )
 
+    text_origin = (text_anchor_x - text_width // 2, text_anchor_y + text_height // 2)
+    if scene.ndim == 3 and scene.shape[2] == 4:
+        # OpenCV 5 writes glyph coverage into the alpha channel even for an opaque
+        # color, so draw the colors and the coverage separately, and only on the
+        # part of the scene the glyphs can reach.
+        # Negative scales can make both dimensions signed as the glyphs invert.
+        margin = abs(text_height) + text_thickness + 2
+        x_end = text_origin[0] + text_width
+        y_end = text_origin[1] - text_height
+        x_min = max(min(text_origin[0], x_end) - margin, 0)
+        y_min = max(min(text_origin[1], y_end) - margin, 0)
+        x_max = min(max(text_origin[0], x_end) + margin, scene.shape[1])
+        y_max = min(max(text_origin[1], y_end) + margin, scene.shape[0])
+        if x_min >= x_max or y_min >= y_max:
+            return scene
+        region = scene[y_min:y_max, x_min:x_max]
+        bgr = np.ascontiguousarray(region[..., :3])
+        coverage = np.zeros(region.shape[:2], dtype=np.uint8)
+        for target, target_color in ((bgr, text_color.as_bgr()), (coverage, (255,))):
+            cv2.putText(
+                img=target,
+                text=text,
+                org=(text_origin[0] - x_min, text_origin[1] - y_min),
+                fontFace=text_font,
+                fontScale=text_scale,
+                color=target_color,
+                thickness=text_thickness,
+                lineType=cv2.LINE_AA,
+            )
+        # An opaque pixel takes the color it has on the BGR copy. A pixel that
+        # lets the background through is composited, so the glyph edges keep the
+        # text color instead of fading toward the scene's hidden one.
+        opaque = region[..., 3] == 255
+        see_through = (coverage > 0) & ~opaque
+        if see_through.any():
+            composited = _composite_over_bgra(
+                region,
+                np.full(bgr.shape, text_color.as_bgr(), dtype=np.float32),
+                coverage[..., np.newaxis].astype(np.float32) / 255.0,
+            )
+            region[see_through] = composited[see_through]
+        region[opaque, :3] = bgr[opaque]
+        return scene
+
     cv2.putText(
         img=scene,
         text=text,
-        org=(text_anchor_x - text_width // 2, text_anchor_y + text_height // 2),
+        org=text_origin,
         fontFace=text_font,
         fontScale=text_scale,
         color=text_color.as_bgr(),
@@ -395,18 +551,78 @@ def draw_text(
     return scene
 
 
+def _overlay_in_scene_channels(
+    bgr: npt.NDArray[np.uint8], channels: int
+) -> npt.NDArray[np.uint8]:
+    """Return a BGR overlay with the channel count of the scene it is drawn on.
+
+    One channel takes the overlay's gray luminance. Four channels append an opaque
+    alpha, so blending makes the drawn pixels of a BGRA scene opaque in proportion to
+    the overlay's alpha.
+    """
+    if channels == 1:
+        gray = cv2.cvtColor(np.ascontiguousarray(bgr), cv2.COLOR_BGR2GRAY)
+        return cast(npt.NDArray[np.uint8], gray)[..., np.newaxis]
+    if channels == 4:
+        opaque = np.full((*bgr.shape[:2], 1), 255, dtype=np.uint8)
+        return np.concatenate((bgr, opaque), axis=2)
+    return bgr
+
+
+def _composite_over_bgra(
+    scene: npt.NDArray[np.uint8],
+    overlay: npt.NDArray[np.uint8],
+    alpha: npt.NDArray[np.float32],
+) -> npt.NDArray[np.uint8]:
+    """Composite `overlay` over a straight-alpha BGRA region.
+
+    Colors are weighted by how much each layer shows and divided by the result's
+    alpha, so a translucent draw on a transparent scene keeps its color instead of
+    fading toward the scene's hidden one. Where the result has no alpha at all the
+    scene's color is kept.
+
+    Args:
+        scene: BGRA region of shape `(H, W, 4)`.
+        overlay: BGR pixels of shape `(H, W, 3)`.
+        alpha: Overlay coverage in `[0, 1]`, of shape `(H, W, 1)`.
+
+    Returns:
+        The composited BGRA region of shape `(H, W, 4)`.
+    """
+    scene_colors = scene[..., :3].astype(np.float32)
+    scene_weight = (1 - alpha) * (scene[..., 3:].astype(np.float32) / 255.0)
+    output_alpha = alpha + scene_weight
+    colors = np.divide(
+        alpha * overlay + scene_weight * scene_colors,
+        output_alpha,
+        out=scene_colors.copy(),
+        where=np.broadcast_to(output_alpha > 0, scene_colors.shape),
+    )
+    return cast(
+        npt.NDArray[np.uint8],
+        cv2.convertScaleAbs(np.dstack([colors, output_alpha * 255.0])),
+    )
+
+
 def draw_image(
     scene: npt.NDArray[np.uint8],
     image: str | npt.NDArray[np.uint8],
     opacity: float,
     rect: Rect,
 ) -> npt.NDArray[np.uint8]:
-    """
-    Draws an image onto a given scene with specified opacity and dimensions.
+    """Draws an image onto a given scene with specified opacity and dimensions.
 
     Args:
-        scene: Background image where the new image will be drawn.
+        scene: Background image where the new image will be drawn: BGR shaped
+            ``(H, W, 3)``, BGRA shaped ``(H, W, 4)``, or grayscale shaped
+            ``(H, W)`` or ``(H, W, 1)``. A grayscale scene receives the gray
+            luminance of the image. On a BGRA scene, drawn pixels also become
+            opaque in proportion to the image's alpha and `opacity`.
         image: Image to draw, either a file path or an already-loaded image array.
+            A 2-D grayscale image is not accepted, whether it is passed as an array
+            or read from a path; convert it to BGR first, for example with
+            `cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)`. A 16-bit image read from a
+            path is scaled down to the 8 bits of the scene.
         opacity: Opacity of the image to be drawn.
         rect: Rectangle specifying where to draw the image.
 
@@ -416,7 +632,8 @@ def draw_image(
     Raises:
         FileNotFoundError: If the image path does not exist.
         OSError: If the image path exists but cannot be decoded.
-        ValueError: For invalid opacity or rectangle dimensions.
+        ValueError: If the image is not 3-D with 3 (BGR) or 4 (BGRA) channels, or
+            for invalid opacity or rectangle dimensions.
 
     Example:
         ```pycon
@@ -440,6 +657,10 @@ def draw_image(
         loaded_image = cv2.imread(image, cv2.IMREAD_UNCHANGED)
         if loaded_image is None:
             raise OSError(f"Could not decode image path ('{image}').")
+        if loaded_image.dtype == np.uint16:
+            # IMREAD_UNCHANGED keeps a 16-bit PNG at 16 bits, which the blend into
+            # the 8-bit scene saturates to 255; keep the high byte instead.
+            loaded_image = np.clip(np.rint(loaded_image / 256), 0, 255).astype(np.uint8)
         image_np = cast(npt.NDArray[np.uint8], loaded_image)
     else:
         image_np = image
@@ -477,23 +698,32 @@ def draw_image(
 
     # Perform blending
     scene_roi = scene[rect_y : rect_y + rect_height, rect_x : rect_x + rect_width]
+    scene_channels = scene_roi.reshape(rect_height, rect_width, -1)
+    overlay = _overlay_in_scene_channels(image_np[:, :, :3], scene_channels.shape[2])
     alpha_float = alpha_scaled.astype(np.float32) / 255.0
-    blended_roi = cv2.convertScaleAbs(
-        (1 - alpha_float[..., np.newaxis]) * scene_roi
-        + alpha_float[..., np.newaxis] * image_np[:, :, :3]
-    )
+    if scene_channels.shape[2] == 4:
+        blended_roi = _composite_over_bgra(
+            scene_channels, overlay[..., :3], alpha_float[..., np.newaxis]
+        )
+    else:
+        blended_roi = cv2.convertScaleAbs(
+            (1 - alpha_float[..., np.newaxis]) * scene_channels
+            + alpha_float[..., np.newaxis] * overlay
+        )
 
-    # Update the scene
-    scene[rect_y : rect_y + rect_height, rect_x : rect_x + rect_width] = blended_roi
+    # Update the scene; OpenCV drops the axis of a one-channel result.
+    scene[rect_y : rect_y + rect_height, rect_x : rect_x + rect_width] = (
+        blended_roi.reshape(scene_roi.shape)
+    )
 
     return scene
 
 
 def calculate_optimal_text_scale(resolution_wh: tuple[int, int]) -> float:
-    """
-    Calculate optimal font scale based on image resolution. Adjusts font scale
-    proportionally to the smallest dimension of the given image resolution for
-    consistent readability.
+    """Calculate optimal font scale based on image resolution.
+
+    Adjusts font scale proportionally to the smallest dimension of the given image
+    resolution for consistent readability.
 
     Args:
         resolution_wh: A tuple of `(width, height)` of the image in pixels.
@@ -515,10 +745,10 @@ def calculate_optimal_text_scale(resolution_wh: tuple[int, int]) -> float:
 
 
 def calculate_optimal_line_thickness(resolution_wh: tuple[int, int]) -> int:
-    """
-    Calculate optimal line thickness based on image resolution. Adjusts the line
-    thickness for readability depending on the smallest dimension of the provided
-    image resolution.
+    """Calculate optimal line thickness based on image resolution.
+
+    Adjusts the line thickness for readability depending on the smallest dimension of
+    the provided image resolution.
 
     Args:
         resolution_wh: A tuple of `(width, height)` of the image in pixels.

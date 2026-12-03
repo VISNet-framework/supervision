@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import tempfile
 from collections.abc import Callable, Iterator
@@ -20,6 +21,7 @@ from supervision._cv2.constants import (
     _CAP_PROP_FRAME_HEIGHT,
     _CAP_PROP_FRAME_WIDTH,
     _CAP_PROP_POS_FRAMES,
+    _CAP_PROP_POS_MSEC,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,15 @@ _CODECS = {
     "mjpg": ("mjpeg", "yuvj420p"),
     "vp09": ("libvpx-vp9", "yuv420p"),
 }
+
+# OpenCV caps the encoder bit rate at INT_MAX and copies it into the bit rate
+# tolerance, a C `int` that PyAV refuses to set any higher.
+_MAX_BIT_RATE = 2**31 - 1
+
+# Bits per pixel per frame that OpenCV's FFmpeg writer targets, keyed by PyAV
+# codec. libx264 is absent on purpose: OpenCV encodes it at CRF 23, libx264's
+# own default, so it needs no options.
+_BITS_PER_PIXEL = {"mpeg4": 2, "mjpeg": 6, "libvpx-vp9": 2}
 
 
 def _video_writer_fourcc(*chars: str) -> int:
@@ -62,17 +73,79 @@ def _codec_details(fourcc: int) -> tuple[str, str]:
         raise ValueError(f"Unsupported video codec: {code!r}") from exc
 
 
+def _opencv_encoder_options(
+    codec: str, fps: float, frame_size: tuple[int, int]
+) -> dict[str, int]:
+    """Return the encoder settings `cv2.VideoWriter` uses for a PyAV codec.
+
+    OpenCV's FFmpeg writer sets the bit rate of every encoder except libx264 from
+    the frame rate and size: two bits per pixel per frame, six for MJPEG. It uses
+    the same value as the rate tolerance, a minimum quantizer of 3 and a keyframe
+    every 12 frames. PyAV leaves the bit rate unset, which encodes the same frames
+    at a lower rate and quality. libx264 needs no options, since OpenCV encodes it
+    at CRF 23, libx264's own default. A frame rate or size that rounds the bit
+    rate down to zero also needs none: a zero rate tolerance makes FFmpeg abort the
+    process, so the encoder keeps PyAV's defaults instead.
+    """
+    bits_per_pixel = _BITS_PER_PIXEL.get(codec)
+    if bits_per_pixel is None:
+        return {}
+    width, height = frame_size
+    bit_rate = int(min(bits_per_pixel * fps * width * height, _MAX_BIT_RATE))
+    if bit_rate < 1:
+        return {}
+    return {
+        "bit_rate": bit_rate,
+        "bit_rate_tolerance": bit_rate,
+        "qmin": 3,
+        "gop_size": 12,
+    }
+
+
+def _timed_frame_rate(
+    count: int, span: float, last_interval: float, last_duration: float
+) -> float:
+    """Return the rate of `count` frames from the first frame's start to the last's end.
+
+    `span` is the time from the first to the last frame's timestamp, in seconds. The
+    last frame's duration is added to it, so `count` divided by the rate is the video's
+    duration and every backend reports the same rate for one file. Returns 0 when fewer
+    than two frames or no positive span are given.
+    """
+    if count < 2 or span <= 0:
+        return 0.0
+    # Some containers omit the last frame duration; use its preceding interval as an
+    # estimate, which may be inaccurate when the final cadence changes abruptly.
+    if last_duration <= 0:
+        last_duration = last_interval if last_interval > 0 else span / (count - 1)
+    return count / (span + last_duration)
+
+
+def _quarter_turns(rotation: int) -> int:
+    """Return the counterclockwise quarter turns OpenCV applies for a display rotation.
+
+    Phones store a portrait video as landscape frames plus a display matrix, and
+    OpenCV's FFmpeg backend turns every frame upright by that matrix, but only for
+    multiples of 90 degrees; any other angle is left alone.
+    """
+    quarter_turns, remainder = divmod(rotation, 90)
+    return 0 if remainder else quarter_turns % 4
+
+
 class _VideoCapture:
     """Expose OpenCV-shaped file capture backed by PyAV decoding."""
 
     def __init__(self, source: str | os.PathLike[str] | int) -> None:
-        """Open a file source and retain a lazy PyAV frame iterator."""
+        """Open a file source and retain a lazy iterator for its first video stream."""
         self._container: Any = None
         self._stream: Any = None
         self._frames: Iterator[Any] | None = None
         self._source = source
         self._position = 0
         self._frame_count_cache: int | None = None
+        self._timestamp_fps_cache: float | None = None
+        self._position_msec = 0.0
+        self._rotation_cache: int | None = None
         self._opened = False
         self._error: Exception | None = None
 
@@ -87,7 +160,8 @@ class _VideoCapture:
             if not self._container.streams.video:
                 raise ValueError(f"Video source has no video stream: {source}")
             self._stream = self._container.streams.video[0]
-            self._frames = iter(self._container.decode(video=self._stream.index))
+            # PyAV's video selector indexes video streams, not all container streams.
+            self._frames = iter(self._container.decode(video=0))
             self._opened = True
         except Exception as exc:
             self._error = exc
@@ -109,36 +183,114 @@ class _VideoCapture:
 
             container = av.open(str(self._source), mode="r")
             try:
-                count = sum(1 for _ in container.decode(video=self._stream.index))
+                count = sum(1 for _ in container.decode(video=0))
             finally:
                 container.close()
         self._frame_count_cache = count
         return count
 
+    def _fps(self) -> float:
+        """Return the stream's average frame rate, else the rate of its timestamps.
+
+        A browser-recorded WebM has no average rate, and its base rate is the
+        container's 1 kHz timebase rather than a frame rate, so the video packets'
+        timestamps are measured before falling back to the base rate.
+        """
+        rate = getattr(self._stream, "average_rate", None)
+        if rate:
+            return float(rate)
+        if self._timestamp_fps_cache is None:
+            self._timestamp_fps_cache = self._timestamp_fps()
+        if self._timestamp_fps_cache > 0:
+            return self._timestamp_fps_cache
+        rate = getattr(self._stream, "base_rate", None)
+        return float(rate) if rate is not None else 0.0
+
+    def _timestamp_fps(self) -> float:
+        """Return frames per second of the video stream's packet timestamps, or 0.
+
+        The rate runs to the end of the last frame, as the decoded timing the OpenCV
+        path uses for a browser WebM does, so both backends report the same rate and the
+        frame count over it keeps the video's duration. Only the video stream is
+        demuxed, on a second handle, so a longer audio track or a missing container
+        duration does not change the result.
+        """
+        import av
+
+        container = av.open(str(self._source), mode="r")
+        try:
+            stream = container.streams.video[0]
+            time_base = stream.time_base
+            # Sort by presentation time: the last frame shown is the one whose
+            # duration ends the video, whatever order the packets are stored in.
+            packets = sorted(
+                (packet.pts, packet.duration or 0)
+                for packet in container.demux(stream)
+                if packet.pts is not None and packet.size > 0
+            )
+        finally:
+            container.close()
+        if len(packets) < 2:
+            return 0.0
+        first_pts = packets[0][0]
+        previous_pts = packets[-2][0]
+        last_pts, last_duration = packets[-1]
+        return _timed_frame_rate(
+            count=len(packets),
+            span=float((last_pts - first_pts) * time_base),
+            last_interval=float((last_pts - previous_pts) * time_base),
+            last_duration=float(last_duration * time_base),
+        )
+
+    def _rotation(self) -> int:
+        """Return the stream's display rotation, decoding one frame on a second handle.
+
+        PyAV only exposes the display matrix on decoded frames, so the first frame is
+        decoded from a separate container to leave this capture's position untouched.
+        """
+        if self._rotation_cache is not None:
+            return self._rotation_cache
+
+        import av
+
+        container = av.open(str(self._source), mode="r")
+        try:
+            frames = container.decode(video=0)
+            rotation = next((int(frame.rotation) for frame in frames), 0)
+        finally:
+            container.close()
+        self._rotation_cache = rotation
+        return rotation
+
     def get(self, property_id: int) -> float:
-        """Return the supported OpenCV capture property as a float."""
+        """Return the supported OpenCV capture property as a float.
+
+        Width and height are those of the upright frames `read` returns, so they swap
+        for a video whose display matrix turns it by a quarter, as in OpenCV.
+        """
         if not self._opened:
             return 0.0
-        if property_id == _CAP_PROP_FRAME_WIDTH:
-            return float(self._stream.width)
-        if property_id == _CAP_PROP_FRAME_HEIGHT:
-            return float(self._stream.height)
+        if property_id in (_CAP_PROP_FRAME_WIDTH, _CAP_PROP_FRAME_HEIGHT):
+            width, height = self._stream.width, self._stream.height
+            if _quarter_turns(self._rotation()) % 2:
+                width, height = height, width
+            return float(width if property_id == _CAP_PROP_FRAME_WIDTH else height)
         if property_id == _CAP_PROP_FPS:
-            rate = getattr(self._stream, "average_rate", None) or getattr(
-                self._stream, "base_rate", None
-            )
-            return float(rate) if rate is not None else 0.0
+            return self._fps()
         if property_id == _CAP_PROP_FRAME_COUNT:
             return float(self._frame_count())
         if property_id == _CAP_PROP_POS_FRAMES:
             return float(self._position)
+        if property_id == _CAP_PROP_POS_MSEC:
+            return self._position_msec
         return 0.0
 
     def _reset(self) -> None:
         """Seek the decoder to the first frame and reset the logical position."""
         self._container.seek(0, stream=self._stream, backward=True)
-        self._frames = iter(self._container.decode(video=self._stream.index))
+        self._frames = iter(self._container.decode(video=0))
         self._position = 0
+        self._position_msec = 0.0
 
     def set(self, property_id: int, value: float) -> bool:
         """Set the supported frame-position property using exact frame decoding."""
@@ -156,7 +308,7 @@ class _VideoCapture:
         return True
 
     def read(self) -> tuple[bool, npt.NDArray[np.uint8] | None]:
-        """Decode and return the next frame in OpenCV's BGR array format."""
+        """Decode and return the next frame upright in OpenCV's BGR array format."""
         if not self._opened or self._frames is None:
             return False, None
         try:
@@ -168,7 +320,13 @@ class _VideoCapture:
             return False, None
 
         self._position += 1
-        return True, frame.to_ndarray(format="bgr24")
+        if frame.time is not None:
+            self._position_msec = frame.time * 1000.0
+        image = frame.to_ndarray(format="bgr24")
+        quarter_turns = _quarter_turns(int(frame.rotation))
+        if quarter_turns:
+            image = np.ascontiguousarray(np.rot90(image, quarter_turns))
+        return True, image
 
     def grab(self) -> bool:
         """Decode and discard one frame."""
@@ -199,10 +357,16 @@ class _VideoWriter:
     ) -> None:
         """Open a PyAV writer for the requested codec and frame dimensions.
 
+        The encoder runs with the rate control `cv2.VideoWriter` sets for the
+        codec, so a video keeps its quality whichever backend writes it.
+
         The PyAV fallback always encodes 3-channel BGR frames, so grayscale
         output is unsupported. ``is_color=False`` is rejected up front rather
         than silently ignored, keeping the OpenCV-shaped contract honest for
         callers that would otherwise expect single-channel writes.
+
+        A frame rate that is not a positive finite number leaves the writer
+        closed, as `cv2.VideoWriter` does, so `isOpened()` returns ``False``.
 
         Raises:
             NotImplementedError: If ``is_color`` is ``False``; grayscale
@@ -222,13 +386,25 @@ class _VideoWriter:
         try:
             import av
 
+            if not math.isfinite(fps) or fps <= 0:
+                raise ValueError(f"Video frame rate must be positive, got {fps}")
             codec, pixel_format = _codec_details(fourcc)
             self._container = av.open(str(filename), mode="w")
             rate = Fraction(str(fps)).limit_denominator(100_000)
+            # MPEG-4 limits the time-base denominator, which is the rate numerator.
+            if codec == "mpeg4" and rate.numerator > 65_535 and fps <= 65_535:
+                rate = rate.limit_denominator(max(1, int(65_535 / fps)))
             self._stream = self._container.add_stream(codec, rate=rate)
             self._stream.width = self._width
             self._stream.height = self._height
             self._stream.pix_fmt = pixel_format
+            encoder_options = _opencv_encoder_options(codec, fps, frame_size)
+            if encoder_options:
+                codec_context = self._stream.codec_context
+                codec_context.bit_rate = encoder_options["bit_rate"]
+                codec_context.bit_rate_tolerance = encoder_options["bit_rate_tolerance"]
+                codec_context.qmin = encoder_options["qmin"]
+                codec_context.gop_size = encoder_options["gop_size"]
             self._opened = True
         except Exception as exc:
             self._error = exc
@@ -284,8 +460,8 @@ def _best_effort_cleanup(action: Callable[[], None], description: str) -> None:
     """Run a cleanup action, logging and suppressing any failure.
 
     Cleanup steps in a ``finally`` block must never raise, otherwise a failing
-    ``container.close()`` (or file removal) would mask or replace the primary
-    result or the original exception that sent control into ``finally``.
+    ``container.close()`` (or file removal) would mask or replace the primary result or
+    the original exception that sent control into ``finally``.
     """
     try:
         action()
@@ -294,7 +470,7 @@ def _best_effort_cleanup(action: Callable[[], None], description: str) -> None:
 
 
 def _mux_audio(source_path: str, video_path: str) -> None:
-    """Remux the source's first audio stream into the processed video with PyAV."""
+    """Remux audio relative to the source video start, preserving its delay."""
     source_container: Any = None
     video_container: Any = None
     output_container: Any = None
@@ -341,9 +517,16 @@ def _mux_audio(source_path: str, video_path: str) -> None:
                 if packet_seconds is not None:
                     video_duration = max(video_duration or 0.0, packet_seconds)
 
-        # Rebase audio independently and stop at the processed video duration, matching
-        # ffmpeg's `-shortest` behavior without requiring a system executable.
+        # The processed video starts at zero. Use the source video origin for audio
+        # too, converting its time base, rather than erasing the audio's delay.
         audio_base: int | None = None
+        if source_container.streams.video:
+            source_video = source_container.streams.video[0]
+            audio_base = round(
+                (source_video.start_time or 0)
+                * source_video.time_base
+                / source_audio.time_base
+            )
         for packet in source_container.demux(source_audio):
             if packet.pts is None and packet.dts is None:
                 continue
@@ -356,7 +539,7 @@ def _mux_audio(source_path: str, video_path: str) -> None:
             if (
                 video_duration is not None
                 and relative_seconds is not None
-                and relative_seconds > video_duration
+                and relative_seconds >= video_duration
             ):
                 break
             packet.pts = relative_pts

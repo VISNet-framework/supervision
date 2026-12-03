@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from contextlib import ExitStack as DoesNotRaise
 
 import numpy as np
@@ -18,6 +19,7 @@ from supervision.detection.utils.iou_and_nms import (
     box_non_max_merge,
     box_non_max_suppression,
     box_soft_non_max_suppression,
+    box_weighted_box_fusion,
     mask_iou_batch,
     mask_non_max_merge,
     mask_non_max_suppression,
@@ -40,7 +42,32 @@ def _rotated_rect(
     corners = np.array(
         [[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]]
     )
-    return (corners @ rot.T + [cx, cy]).astype(np.float32)
+    rotated: np.ndarray = (corners @ rot.T + [cx, cy]).astype(np.float32)
+    return rotated
+
+
+def _rotated_rect_shifted_along_axis(
+    width: float, height: float, angle_deg: float, shift: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a float64 rotated rectangle and its copy moved along its long axis.
+
+    Their overlapping long edges are collinear up to rounding, and the true IoU is
+    exactly ``(width - shift) / (width + shift)``.
+    """
+    angle = np.deg2rad(angle_deg)
+    axis = np.array([np.cos(angle), np.sin(angle)])
+    normal = np.array([-axis[1], axis[0]])
+    half_width, half_height = axis * width / 2, normal * height / 2
+    center = np.array([200.0, 200.0])
+    box = np.array(
+        [
+            center - half_width - half_height,
+            center + half_width - half_height,
+            center + half_width + half_height,
+            center - half_width + half_height,
+        ]
+    )
+    return box, box + axis * shift
 
 
 def _aabb_of(corners: np.ndarray) -> np.ndarray:
@@ -173,7 +200,7 @@ def test_group_overlapping_boxes(
     predictions: np.ndarray,
     iou_threshold: float,
     expected_result: list[list[int]],
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = _group_overlapping_boxes(
@@ -279,12 +306,13 @@ def test_box_non_max_suppression(
     predictions: np.ndarray,
     iou_threshold: float,
     expected_result: np.ndarray | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = box_non_max_suppression(
             predictions=predictions, iou_threshold=iou_threshold
         )
+        assert expected_result is not None
         assert np.array_equal(result, expected_result)
 
 
@@ -414,10 +442,11 @@ def test_box_soft_non_max_suppression(
     predictions: np.ndarray,
     sigma: float,
     expected_result: np.ndarray | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = box_soft_non_max_suppression(predictions=predictions, sigma=sigma)
+        assert expected_result is not None
         np.testing.assert_almost_equal(result, expected_result, decimal=5)
 
 
@@ -618,12 +647,13 @@ def test_mask_non_max_suppression(
     masks: np.ndarray,
     iou_threshold: float,
     expected_result: np.ndarray | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = mask_non_max_suppression(
             predictions=predictions, masks=masks, iou_threshold=iou_threshold
         )
+        assert expected_result is not None
         assert np.array_equal(result, expected_result)
 
 
@@ -769,12 +799,13 @@ def test_mask_soft_non_max_suppression(
     masks: np.ndarray,
     sigma: float,
     expected_result: np.ndarray | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = mask_soft_non_max_suppression(
             predictions=predictions, masks=masks, sigma=sigma
         )
+        assert expected_result is not None
         np.testing.assert_almost_equal(result, expected_result, decimal=5)
 
 
@@ -949,7 +980,7 @@ def test_mask_non_max_merge(
     masks: np.ndarray,
     iou_threshold: float,
     expected_result: list[list[int]],
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = mask_non_max_merge(
@@ -1205,7 +1236,7 @@ def test_box_iou(
     box_detection: list[float] | np.ndarray,
     overlap_metric: str | OverlapMetric,
     expected_overlap: float,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     with exception:
         result = box_iou(
@@ -1476,8 +1507,9 @@ def test_box_iou_batch(
     boxes_detection: np.ndarray,
     overlap_metric: str | OverlapMetric,
     expected_overlap: np.ndarray | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
+    """Return pairwise overlaps with the public float32 dtype and expected values."""
     with exception:
         result = box_iou_batch(
             boxes_true=boxes_true,
@@ -1486,6 +1518,8 @@ def test_box_iou_batch(
         )
 
         assert isinstance(result, np.ndarray)
+        assert result.dtype == np.float32
+        assert expected_overlap is not None
         assert result.shape == expected_overlap.shape
         assert np.allclose(
             result,
@@ -1549,8 +1583,10 @@ def _boundary_box_pair(
     Both boxes are `side`x`side`; the second is shifted by `shift` along x so
     the intersection is `shift`x`side` and the union is `2*side**2 - shift*side`.
     """
-    box_a = np.array([[origin, origin, origin + side, origin + side]], dtype=dtype)
-    box_b = np.array(
+    box_a: np.ndarray = np.array(
+        [[origin, origin, origin + side, origin + side]], dtype=dtype
+    )
+    box_b: np.ndarray = np.array(
         [[origin + shift, origin, origin + side + shift, origin + side]],
         dtype=dtype,
     )
@@ -1577,11 +1613,11 @@ def test_box_iou_batch_float64_input_precision_at_2pow24_boundary(
 ) -> None:
     """`float64`/`int64` inputs keep full precision at the `2**24` boundary.
 
-    `float64` accumulation is exact for these integer-valued coordinates, so the
-    result must match the analytic value. Two 50x50 boxes shifted by 25 in x give
-    intersection 25*50=1250 and union 2*2500-1250=3750, so IoU=1/3 and IoS=0.5.
-    This does not exercise the `float32`-storage case, which cannot be recovered
-    inside this function; it guards the `float64`/`int64` accumulation path only.
+    `float64` accumulation is exact for these integer-valued coordinates, so the result
+    must match the analytic value. Two 50x50 boxes shifted by 25 in x give intersection
+    25*50=1250 and union 2*2500-1250=3750, so IoU=1/3 and IoS=0.5. This does not
+    exercise the `float32`-storage case, which cannot be recovered inside this function;
+    it guards the `float64`/`int64` accumulation path only.
     """
     box_a, box_b = _boundary_box_pair(origin, dtype=np.float64)
 
@@ -1595,9 +1631,9 @@ def test_box_iou_batch_float64_input_precision_at_2pow24_boundary(
 def test_box_iou_batch_int32_input_does_not_overflow() -> None:
     """`int32` coordinates with large areas must not overflow to a wrong IoU.
 
-    A 60000x60000 box has area 3.6e9, which wraps to a negative value in `int32`.
-    Before upcasting the corners to `float64`, this made the union non-positive
-    and the function returned `0.0`; it must now return the analytic IoU of 1/3.
+    A 60000x60000 box has area 3.6e9, which wraps to a negative value in `int32`. Before
+    upcasting the corners to `float64`, this made the union non-positive and the
+    function returned `0.0`; it must now return the analytic IoU of 1/3.
     """
     side, shift = 60000, 30000
     box_a, box_b = _boundary_box_pair(0, side=side, shift=shift, dtype=np.int32)
@@ -1706,10 +1742,9 @@ def test_oriented_box_iou_batch_is_invariant_to_non_square_scaling(
 ) -> None:
     """IoU is invariant under per-axis (anisotropic) scaling.
 
-    An affine map multiplies every area — intersection and union alike — by the
-    same determinant, so exact polygon IoU is unchanged. Equality is exact
-    because the computation is rasterization-free; the analytic IoU of these two
-    rectangles is 0.25.
+    An affine map multiplies every area — intersection and union alike — by the same
+    determinant, so exact polygon IoU is unchanged. Equality is exact because the
+    computation is rasterization-free; the analytic IoU of these two rectangles is 0.25.
     """
     boxes_true = np.array([[[1, 0], [0, 1], [3, 4], [4, 3]]], dtype=np.float32)
     boxes_detection = np.array([[[1, 1], [2, 0], [4, 2], [3, 3]]], dtype=np.float32)
@@ -1739,9 +1774,10 @@ class TestOrientedBoxIouBatch:
     ) -> None:
         """IoU is invariant under uniform scaling and translation.
 
-        Both are affine maps, so exact polygon IoU matches the small-coordinate
-        baseline exactly — free of the pixel-quantization error that the prior
-        rasterization-based implementation exhibited."""
+        Both are affine maps, so exact polygon IoU matches the small-coordinate baseline
+        exactly — free of the pixel-quantization error that the prior rasterization-
+        based implementation exhibited.
+        """
         boxes_true = _rotated_rect(50, 50, 40, 20, 30)[None]
         boxes_detection = _rotated_rect(52, 48, 40, 20, 35)[None]
         baseline = oriented_box_iou_batch(boxes_true, boxes_detection)
@@ -1852,8 +1888,8 @@ class TestOrientedBoxIouBatch:
     def test_envelope_overlap_without_polygon_overlap_scores_zero(self) -> None:
         """Parallel rotated bars share an envelope but not a body, so they score 0.
 
-        Exercises the path where a pair passes the axis-aligned gate yet has no
-        exact polygon intersection.
+        Exercises the path where a pair passes the axis-aligned gate yet has no exact
+        polygon intersection.
         """
         boxes_true = _rotated_rect(50, 50, 100, 4, 45)[None]
         boxes_detection = _rotated_rect(72, 28, 100, 4, 45)[None]
@@ -1935,7 +1971,7 @@ class TestOrientedBoxIouBatch:
         ],
     )
     def test_invalid_shape_raises_value_error(
-        self, bad_shape: tuple, match: str
+        self, bad_shape: tuple[int, ...], match: str
     ) -> None:
         """Inputs with wrong shape raise ValueError before any computation."""
         boxes_bad = np.zeros(bad_shape, dtype=np.float32)
@@ -1944,14 +1980,95 @@ class TestOrientedBoxIouBatch:
         with pytest.raises(ValueError, match=match):
             oriented_box_iou_batch(boxes_bad, boxes_ok)
 
+    @pytest.mark.parametrize(
+        ("angle_deg", "shift"),
+        [
+            pytest.param(15.0, 20.0, id="reported-as-identical-at-15-deg"),
+            pytest.param(10.0, 50.0, id="reported-as-identical-at-10-deg"),
+            pytest.param(25.0, 50.0, id="reported-as-disjoint-at-25-deg"),
+            pytest.param(20.0, 10.0, id="underestimated-at-20-deg"),
+        ],
+    )
+    def test_matches_analytic_iou_for_collinear_edges(
+        self, angle_deg: float, shift: float
+    ) -> None:
+        """Rectangles shifted along their axis score their analytic IoU."""
+        box_a, box_b = _rotated_rect_shifted_along_axis(100, 40, angle_deg, shift)
+
+        iou = oriented_box_iou_batch(box_a[None], box_b[None])
+
+        assert iou[0, 0] == pytest.approx((100 - shift) / (100 + shift), abs=1e-4)
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_matches_analytic_iou_for_random_collinear_edges(
+        self, dtype: type[np.floating]
+    ) -> None:
+        """Seeded rectangles shifted along their axis all score their analytic IoU."""
+        rng = np.random.default_rng(0)
+        widths = rng.uniform(8, 200, 1000)
+        heights = rng.uniform(8, 200, 1000)
+        angles = rng.uniform(0, 180, 1000)
+        shifts = rng.uniform(0, widths)
+        pairs = [
+            _rotated_rect_shifted_along_axis(*parameters)
+            for parameters in zip(widths, heights, angles, shifts)
+        ]
+
+        scores = [
+            oriented_box_iou_batch(
+                box_a[None].astype(dtype), box_b[None].astype(dtype)
+            )[0, 0]
+            for box_a, box_b in pairs
+        ]
+
+        np.testing.assert_allclose(
+            scores, (widths - shifts) / (widths + shifts), atol=1e-3
+        )
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_tiny_identical_boxes_score_one(self, dtype: type[np.floating]) -> None:
+        """A box far below one coordinate unit in size fully overlaps itself."""
+        box = (_rotated_rect(0, 0, 0.002, 0.001, 30).astype(np.float64) + 0.5)[None]
+        boxes_true = box.astype(dtype)
+
+        iou = oriented_box_iou_batch(boxes_true, boxes_true.copy())
+
+        assert iou[0, 0] == pytest.approx(1.0, abs=1e-3)
+
 
 class TestOrientedBoxNonMaxSuppression:
     """Tests for `oriented_box_non_max_suppression`."""
 
+    @pytest.mark.parametrize(
+        ("angle_deg", "shift", "expected_keep"),
+        [
+            pytest.param(10.0, 50.0, [True, True], id="keeps-low-true-overlap"),
+            pytest.param(50.0, 10.0, [True, False], id="suppresses-high-true-overlap"),
+        ],
+    )
+    def test_uses_true_overlap_for_collinear_edges(
+        self, angle_deg: float, shift: float, expected_keep: list[bool]
+    ) -> None:
+        """Suppression of axis-shifted rectangles follows their analytic IoU."""
+        box_a, box_b = _rotated_rect_shifted_along_axis(100, 40, angle_deg, shift)
+        predictions = np.array(
+            [[*_aabb_of(box_a), 0.9, 0], [*_aabb_of(box_b), 0.8, 0]], dtype=np.float32
+        )
+
+        keep = oriented_box_non_max_suppression(
+            predictions=predictions,
+            oriented_boxes=np.stack([box_a, box_b]),
+            iou_threshold=0.5,
+        )
+
+        assert keep.tolist() == expected_keep
+
     def test_keeps_x_pattern(self) -> None:
-        """X-pattern: two thin rectangles crossing at +/-45° share an AABB but
-        barely overlap as OBBs. AABB-NMS would suppress one; OBB-NMS must keep
-        both."""
+        """X-pattern: two thin rectangles crossing at +/-45° share an AABB but barely
+        overlap as OBBs.
+
+        AABB-NMS would suppress one; OBB-NMS must keep both.
+        """
         quad_a = _rotated_rect(50, 50, 100, 10, +45)
         quad_b = _rotated_rect(50, 50, 100, 10, -45)
         oriented_boxes = np.stack([quad_a, quad_b])
@@ -1981,7 +2098,10 @@ class TestOrientedBoxNonMaxSuppression:
     def test_suppression_is_class_aware(
         self, class_id_b: int, expected_keep: list[bool]
     ) -> None:
-        """Same class: lower-score OBB suppressed. Different class: both kept."""
+        """Same class: lower-score OBB suppressed.
+
+        Different class: both kept.
+        """
         quad = _rotated_rect(50, 50, 100, 10, 45)
         shifted = _rotated_rect(51, 51, 100, 10, 45)
         oriented_boxes = np.stack([quad, shifted])
@@ -2001,8 +2121,8 @@ class TestOrientedBoxNonMaxSuppression:
         assert np.array_equal(keep, np.array(expected_keep))
 
     def test_length_mismatch_raises(self) -> None:
-        """Mismatched predictions and oriented_boxes must fail loudly, not
-        silently misalign rows."""
+        """Mismatched predictions and oriented_boxes must fail loudly, not silently
+        misalign rows."""
         predictions = np.zeros((3, 5), dtype=np.float32)
         oriented_boxes = np.zeros((2, 4, 2), dtype=np.float32)
         with pytest.raises(ValueError, match="same length"):
@@ -2130,8 +2250,8 @@ class TestOrientedBoxNonMaxMerge:
         assert groups == [[0]]
 
     def test_groups_overlapping_oriented_boxes(self) -> None:
-        """Two near-identical OBBs should be merged into one group; an X-pattern
-        pair should produce two separate groups."""
+        """Two near-identical OBBs should be merged into one group; an X-pattern pair
+        should produce two separate groups."""
         quad_dup_a = _rotated_rect(50, 50, 100, 10, 45)
         quad_dup_b = _rotated_rect(51, 51, 100, 10, 45)
         quad_x = _rotated_rect(50, 50, 100, 10, -45)
@@ -2188,10 +2308,10 @@ def test_detections_obb_overlap_filter_large_origin_duplicates_deduplicate(
 
 
 class TestIouThresholdValidation:
-    """Invalid IoU thresholds must raise `ValueError` on public NMS/NMM APIs."""
+    """Invalid IoU thresholds must raise `ValueError` on public overlap filters."""
 
     @pytest.mark.parametrize(
-        ("function", "kwargs"),
+        ("fn_function", "kwargs"),
         [
             pytest.param(
                 box_non_max_suppression,
@@ -2202,6 +2322,11 @@ class TestIouThresholdValidation:
                 box_non_max_merge,
                 {"predictions": np.empty((0, 5), dtype=np.float32)},
                 id="box-nmm",
+            ),
+            pytest.param(
+                box_weighted_box_fusion,
+                {"predictions": np.empty((0, 5), dtype=np.float32)},
+                id="box-weighted-box-fusion",
             ),
             pytest.param(
                 mask_non_max_suppression,
@@ -2240,13 +2365,13 @@ class TestIouThresholdValidation:
     @pytest.mark.parametrize("iou_threshold", [-0.1, 1.1])
     def test_rejects_thresholds_outside_closed_unit_interval(
         self,
-        function: Callable[..., object],
+        fn_function: Callable[..., object],
         kwargs: dict[str, object],
         iou_threshold: float,
     ) -> None:
         """Each public overlap filter rejects thresholds outside [0, 1]."""
         with pytest.raises(ValueError, match="closed range from 0 to 1"):
-            function(iou_threshold=iou_threshold, **kwargs)
+            fn_function(iou_threshold=iou_threshold, **kwargs)
 
 
 def _naive_mask_iou(
@@ -2262,12 +2387,13 @@ def _naive_mask_iou(
         denominator = area_true[:, None] + area_detection - intersection
     else:
         denominator = np.minimum(area_true[:, None], area_detection)
-    return np.divide(
+    iou: np.ndarray = np.divide(
         intersection,
         denominator,
         out=np.zeros((len(masks_true), len(masks_detection)), dtype=float),
         where=denominator != 0,
     )
+    return iou
 
 
 class TestMaskIouBatch:
@@ -2330,6 +2456,68 @@ class TestMaskIouBatch:
         with pytest.raises(ValueError, match="must share the same"):
             mask_iou_batch(masks_true, masks_detection)
 
+    def test_compact_masks_mismatched_spatial_shape_raises(self) -> None:
+        """Compact masks must reject different image canvases like dense masks."""
+        from supervision.detection.compact_mask import CompactMask
+
+        true_mask = np.zeros((1, 10, 10), dtype=bool)
+        detection_mask = np.zeros((1, 20, 20), dtype=bool)
+        true_compact = CompactMask.from_dense(
+            true_mask, np.array([[0, 0, 9, 9]], dtype=np.float32), (10, 10)
+        )
+        detection_compact = CompactMask.from_dense(
+            detection_mask, np.array([[0, 0, 19, 19]], dtype=np.float32), (20, 20)
+        )
+
+        with pytest.raises(ValueError, match="must share the same"):
+            mask_iou_batch(true_compact, detection_compact)
+
+    def test_compact_masks_match_dense_precision_at_nms_threshold(self) -> None:
+        """Compact and dense NMS must make the same threshold decision."""
+        from supervision.detection.compact_mask import CompactMask
+
+        masks = np.zeros((2, 1, 10), dtype=bool)
+        masks[0, 0, 0] = True
+        masks[1, 0, :] = True
+        boxes = np.array([[0, 0, 9, 0], [0, 0, 9, 0]], dtype=np.float32)
+        compact_masks = CompactMask.from_dense(masks, boxes, image_shape=(1, 10))
+        predictions = np.array(
+            [[0, 0, 9, 0, 0.8, 0], [0, 0, 9, 0, 0.9, 0]], dtype=np.float32
+        )
+
+        dense_keep = mask_non_max_suppression(predictions, masks, iou_threshold=0.1)
+        compact_keep = mask_non_max_suppression(
+            predictions, compact_masks, iou_threshold=0.1
+        )
+
+        np.testing.assert_array_equal(compact_keep, dense_keep)
+
+    def test_compact_masks_validate_overlap_metric_without_overlapping_boxes(
+        self,
+    ) -> None:
+        """Invalid metrics must fail even when the bbox pre-filter finds no pairs."""
+        from supervision.detection.compact_mask import CompactMask
+
+        true_mask = np.zeros((1, 4, 4), dtype=bool)
+        true_mask[0, 0, 0] = True
+        detection_mask = np.zeros((1, 4, 4), dtype=bool)
+        detection_mask[0, 3, 3] = True
+        true_compact = CompactMask.from_dense(
+            true_mask, np.array([[0, 0, 0, 0]], dtype=np.float32), image_shape=(4, 4)
+        )
+        detection_compact = CompactMask.from_dense(
+            detection_mask,
+            np.array([[3, 3, 3, 3]], dtype=np.float32),
+            image_shape=(4, 4),
+        )
+
+        with pytest.raises(ValueError, match="overlap_metric"):
+            mask_iou_batch(
+                true_compact,
+                detection_compact,
+                overlap_metric="bad",  # type: ignore[arg-type]
+            )
+
     def test_invalid_ndim_raises(self) -> None:
         """2D and 4D inputs must raise ValueError before reaching shape[1:] check."""
         mask_3d = np.zeros((1, 10, 10), dtype=bool)
@@ -2362,7 +2550,7 @@ class TestMaskIouBatch:
         )
 
     def test_matmul_emits_no_runtime_warnings(
-        self, recwarn: pytest.WarningsChecker
+        self, recwarn: pytest.WarningsRecorder
     ) -> None:
         """mask_iou_batch on bool input must not emit any RuntimeWarning."""
         rng = np.random.default_rng(2)
@@ -2375,7 +2563,7 @@ class TestMaskIouBatch:
         )
 
     def test_float64_promotion_for_large_float32_masks(self) -> None:
-        """float32 masks with pixel count > 2**24 must give exact IoU via float64."""
+        """Float32 masks with pixel count > 2**24 must give exact IoU via float64."""
         # 1x(2**24+1) pixels: float32 area sum rounds, float64 area sum is exact.
         # Without CRIT-2 fix, IoU would exceed 1.0 due to dtype mismatch.
         mask = np.ones((1, 1, 2**24 + 1), dtype=np.float32)
@@ -2397,7 +2585,7 @@ class TestMaskIouBatch:
         np.testing.assert_allclose(mask_iou_batch(masks, cm), dense_vs_dense, rtol=1e-5)
 
     def test_detection_exceeds_limit_warns_and_completes(self) -> None:
-        """detection > memory_limit emits UserWarning; result shape is still correct."""
+        """Detection > memory_limit emits UserWarning; result shape is still correct."""
         rng = np.random.default_rng(4)
         masks_true = rng.random((3, 32, 32)) > 0.5
         # 500 x 1024 px x 4 bytes ~2 MB > memory_limit=1 MB triggers OOM warning.
@@ -2454,7 +2642,8 @@ class TestBoxIouBatchWithJaccard:
             wh = rng.uniform(0, 40, (n, 2))
             if seed == 4 and n:  # inject zero/negative-width degenerate boxes
                 wh[rng.integers(0, n), 0] = rng.choice([0.0, -5.0])
-            return np.hstack([xy, wh]).tolist()
+            boxes: list[list[float]] = np.hstack([xy, wh]).tolist()
+            return boxes
 
         boxes_true, boxes_detection = _boxes(n_gt), _boxes(n_dt)
         is_crowd = (rng.random(n_gt) < 0.3).tolist()
@@ -2513,7 +2702,8 @@ class TestBoxIouBatchWithJaccard:
         def _boxes(n: int) -> list[list[float]]:
             xy = rng.uniform(0, 100, (n, 2))
             wh = rng.uniform(1, 40, (n, 2))
-            return np.hstack([xy, wh]).tolist()
+            boxes: list[list[float]] = np.hstack([xy, wh]).tolist()
+            return boxes
 
         boxes_true = _boxes(n_gt)
         boxes_detection = _boxes(n_dt)
@@ -2627,3 +2817,741 @@ class TestBoxNonMaxMerge:
         result = box_non_max_merge(predictions, iou_threshold=0.5)
         assert len(result) == 1
         assert len(result[0]) == 2
+
+
+class TestBoxWeightedBoxFusion:
+    """box_weighted_box_fusion fuses overlapping boxes into confidence-weighted ones."""
+
+    def test_fuses_overlap_just_above_threshold(self) -> None:
+        """Fuse boxes whose float64 overlap rounds down to the threshold in float32."""
+        predictions = np.array(
+            [[0, 0, 100, 100, 0.9, 0], [0, 0, 100, 50.000002, 0.8, 0]],
+            dtype=np.float64,
+        )
+
+        result = box_weighted_box_fusion(predictions)
+
+        assert result.shape == (1, 6)
+
+    def test_keeps_identical_boxes_with_large_coordinates_in_one_cluster(self) -> None:
+        """Fuse identical boxes at a huge coordinate origin into a single cluster.
+
+        Averaging absolute coordinates of 1e16 loses low bits, which would shift the
+        fused box away from its identical members and split the cluster.
+        """
+        predictions = np.array(
+            [
+                [1e16, 0, 1e16 + 2, 2, 0.9, 0],
+                [1e16, 0, 1e16 + 2, 2, 0.8, 0],
+                [1e16, 0, 1e16 + 2, 2, 0.7, 0],
+            ],
+            dtype=np.float64,
+        )
+
+        result = box_weighted_box_fusion(predictions)
+
+        assert result.shape == (1, 6)
+        assert np.allclose(result[0, 4], 0.8)
+
+    @pytest.mark.parametrize(
+        ("overlap_metric", "expected_result"),
+        [
+            pytest.param(
+                OverlapMetric.IOU,
+                [[0.0, 0.0, 10.0, 10.0, 0.9], [2.0, 2.0, 8.0, 8.0, 0.6]],
+                id="iou-keeps-contained-box-separate",
+            ),
+            pytest.param(
+                OverlapMetric.IOS,
+                [[0.8, 0.8, 9.2, 9.2, 0.75]],
+                id="ios-fuses-contained-box",
+            ),
+        ],
+    )
+    def test_overlap_metric_controls_fusion_of_contained_box(
+        self, overlap_metric: OverlapMetric, expected_result: list[list[float]]
+    ) -> None:
+        """A contained box fuses under IOS but stays separate under IOU."""
+        predictions = np.array([[0.0, 0.0, 10.0, 10.0, 0.9], [2.0, 2.0, 8.0, 8.0, 0.6]])
+
+        result = box_weighted_box_fusion(
+            predictions, iou_threshold=0.5, overlap_metric=overlap_metric
+        )
+
+        assert result.shape == np.shape(expected_result)
+        np.testing.assert_allclose(result, expected_result)
+
+    @pytest.mark.parametrize(
+        ("iou_threshold", "second_box", "expected_result"),
+        [
+            pytest.param(
+                0.0,
+                [20.0, 0.0, 30.0, 10.0, 0.6],
+                [[0.0, 0.0, 10.0, 10.0, 0.9], [20.0, 0.0, 30.0, 10.0, 0.6]],
+                id="zero-threshold-keeps-disjoint-boxes",
+            ),
+            pytest.param(
+                0.0,
+                [10.0, 0.0, 20.0, 10.0, 0.6],
+                [[0.0, 0.0, 10.0, 10.0, 0.9], [10.0, 0.0, 20.0, 10.0, 0.6]],
+                id="zero-threshold-keeps-touching-boxes",
+            ),
+            pytest.param(
+                0.0,
+                [2.0, 2.0, 8.0, 8.0, 0.6],
+                [[0.8, 0.8, 9.2, 9.2, 0.75]],
+                id="zero-threshold-fuses-positive-overlap",
+            ),
+            pytest.param(
+                1.0,
+                [0.0, 0.0, 10.0, 10.0, 0.6],
+                [[0.0, 0.0, 10.0, 10.0, 0.9], [0.0, 0.0, 10.0, 10.0, 0.6]],
+                id="unit-threshold-keeps-identical-boxes",
+            ),
+        ],
+    )
+    def test_threshold_endpoints_require_strictly_greater_overlap(
+        self,
+        iou_threshold: float,
+        second_box: list[float],
+        expected_result: list[list[float]],
+    ) -> None:
+        """Endpoint thresholds accept only overlaps strictly above the threshold."""
+        predictions = np.array([[0.0, 0.0, 10.0, 10.0, 0.9], second_box])
+
+        result = box_weighted_box_fusion(predictions, iou_threshold=iou_threshold)
+
+        assert result.shape == np.shape(expected_result)
+        np.testing.assert_allclose(result, expected_result)
+
+    @pytest.mark.parametrize(
+        ("predictions", "iou_threshold", "expected_result"),
+        [
+            pytest.param(
+                np.empty(shape=(0, 6)),
+                0.5,
+                np.empty(shape=(0, 6)),
+                id="empty-input-preserves-shape",
+            ),
+            pytest.param(
+                np.array([[10.0, 10.0, 40.0, 40.0, 0.8, 0.0]]),
+                0.5,
+                np.array([[10.0, 10.0, 40.0, 40.0, 0.8, 0.0]]),
+                id="single-box-returned-unchanged",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+                    ]
+                ),
+                0.5,
+                np.array([[0.8 / 1.7, 0.8 / 1.7, 17.8 / 1.7, 17.8 / 1.7, 0.85, 0.0]]),
+                id="two-overlapping-same-class-confidence-weighted-fuse",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 5.0, 5.0, 0.7, 0.0],
+                        [100.0, 100.0, 110.0, 110.0, 0.9, 1.0],
+                    ]
+                ),
+                0.5,
+                np.array(
+                    [
+                        [100.0, 100.0, 110.0, 110.0, 0.9, 1.0],
+                        [0.0, 0.0, 5.0, 5.0, 0.7, 0.0],
+                    ]
+                ),
+                id="non-overlapping-kept-and-ordered-by-score",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [0.0, 0.0, 10.0, 10.0, 0.8, 1.0],
+                    ]
+                ),
+                0.5,
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [0.0, 0.0, 10.0, 10.0, 0.8, 1.0],
+                    ]
+                ),
+                id="same-box-different-class-not-fused",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9],
+                        [1.0, 1.0, 11.0, 11.0, 0.8],
+                    ]
+                ),
+                0.5,
+                np.array([[0.8 / 1.7, 0.8 / 1.7, 17.8 / 1.7, 17.8 / 1.7, 0.85]]),
+                id="no-class-column-fuses-and-keeps-five-columns",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [3.0, 0.0, 13.0, 10.0, 0.8, 0.0],
+                        [4.0, 0.0, 14.0, 10.0, 0.7, 0.0],
+                    ]
+                ),
+                0.5,
+                np.array([[5.2 / 2.4, 0.0, 29.2 / 2.4, 10.0, 0.8, 0.0]]),
+                id="three-box-chain-joins-drifted-fused-box",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.95, 0.0],
+                        [3.0, 0.0, 13.0, 10.0, 0.9, 0.0],
+                        [4.5, 0.0, 14.5, 10.0, 0.8, 0.0],
+                    ]
+                ),
+                0.5,
+                np.array([[6.3 / 2.65, 0.0, 32.8 / 2.65, 10.0, 2.65 / 3, 0.0]]),
+                id="three-box-chain-missing-seed-joins-fused-box",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [6.0, 0.0, 16.0, 10.0, 0.8, 0.0],
+                        [4.0, 0.0, 14.0, 10.0, 0.7, 0.0],
+                    ]
+                ),
+                0.3,
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [7.6 / 1.5, 0.0, 22.6 / 1.5, 10.0, 0.75, 0.0],
+                    ]
+                ),
+                id="box-joins-best-overlapping-cluster-not-first",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [0.0, 0.0, 10.0, 5.0, 0.8, 0.0],
+                    ]
+                ),
+                0.5,
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [0.0, 0.0, 10.0, 5.0, 0.8, 0.0],
+                    ]
+                ),
+                id="overlap-equal-to-threshold-keeps-boxes-apart",
+            ),
+        ],
+    )
+    def test_fuses_same_class_boxes_and_preserves_other_predictions(
+        self,
+        predictions: np.ndarray,
+        iou_threshold: float,
+        expected_result: np.ndarray,
+    ) -> None:
+        """WBF fuses overlapping same-class boxes by confidence-weighted averaging."""
+        result = box_weighted_box_fusion(
+            predictions=predictions, iou_threshold=iou_threshold
+        )
+
+        assert result.shape == expected_result.shape
+        assert np.allclose(result, expected_result)
+
+    def test_zero_scores_use_uniform_average(self) -> None:
+        """All-zero confidences fuse via a plain coordinate average."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.0, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.0, 0.0],
+            ]
+        )
+
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+
+        assert result.shape == (1, 6)
+        assert np.allclose(result[0, :4], [0.5, 0.5, 10.5, 10.5])
+
+    def test_pulls_toward_higher_confidence_box(self) -> None:
+        """The fused box lies closer to its higher-confidence member."""
+        high_box = np.array([0.0, 0.0, 10.0, 10.0])
+        low_box = np.array([4.0, 4.0, 14.0, 14.0])
+        predictions = np.array(
+            [
+                [*high_box, 0.95, 0.0],
+                [*low_box, 0.55, 0.0],
+            ]
+        )
+
+        fused_box = box_weighted_box_fusion(predictions, iou_threshold=0.2)[0, :4]
+
+        assert np.all(np.abs(fused_box - high_box) < np.abs(fused_box - low_box))
+
+    @pytest.mark.parametrize(
+        "num_models", [2, pytest.param(np.int64(2), id="numpy-integer")]
+    )
+    def test_num_models_demotes_box_missed_by_other_models(
+        self, num_models: int
+    ) -> None:
+        """A box seen by one of two models is halved; a box both models saw is not."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [50.0, 50.0, 60.0, 60.0, 0.9, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+            ]
+        )
+        result = box_weighted_box_fusion(
+            predictions, iou_threshold=0.5, num_models=num_models
+        )
+        assert np.allclose(result[:, 4], [0.85, 0.45])
+
+    def test_cluster_larger_than_num_models_keeps_mean_score(self) -> None:
+        """A cluster with more boxes than models keeps its plain mean confidence."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+                [0.0, 1.0, 10.0, 11.0, 0.7, 0.0],
+            ]
+        )
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5, num_models=2)
+        assert np.allclose(result[:, 4], [0.8])
+
+    @pytest.mark.parametrize("num_models", [None, 1])
+    def test_single_model_count_keeps_unscaled_confidence(
+        self, num_models: int | None
+    ) -> None:
+        """Setting num_models to 1 gives the same output as leaving it unset."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+                [50.0, 50.0, 60.0, 60.0, 0.6, 0.0],
+                [0.0, 0.0, 10.0, 10.0, 0.7, 1.0],
+            ]
+        )
+        expected = np.array(
+            [
+                [0.8 / 1.7, 0.8 / 1.7, 17.8 / 1.7, 17.8 / 1.7, 0.85, 0.0],
+                [0.0, 0.0, 10.0, 10.0, 0.7, 1.0],
+                [50.0, 50.0, 60.0, 60.0, 0.6, 0.0],
+            ]
+        )
+
+        result = box_weighted_box_fusion(
+            predictions, iou_threshold=0.5, num_models=num_models
+        )
+
+        assert result.shape == expected.shape
+        np.testing.assert_allclose(result, expected)
+
+    @pytest.mark.parametrize("num_models", [0, -1, 2.0, True])
+    def test_rejects_num_models_that_is_not_positive_integer(
+        self, num_models: int
+    ) -> None:
+        """A zero, negative, float or bool model count raises even for empty input."""
+        predictions = np.empty((0, 6))
+        with pytest.raises(ValueError, match="num_models must be a positive integer"):
+            box_weighted_box_fusion(predictions, num_models=num_models)
+
+    def test_tied_classes_come_back_in_ascending_class_id(self) -> None:
+        """Equal-score boxes of different classes come back in ascending class id."""
+        predictions = np.array(
+            [
+                [40.0, 0.0, 50.0, 10.0, 0.5, 2.0],
+                [0.0, 0.0, 10.0, 10.0, 0.5, 0.0],
+                [20.0, 0.0, 30.0, 10.0, 0.5, 1.0],
+            ]
+        )
+        expected_result = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.5, 0.0],
+                [20.0, 0.0, 30.0, 10.0, 0.5, 1.0],
+                [40.0, 0.0, 50.0, 10.0, 0.5, 2.0],
+            ]
+        )
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert np.array_equal(result, expected_result)
+
+    def test_tied_boxes_of_one_class_keep_input_order(self) -> None:
+        """Twenty disjoint equal-score boxes of one class come back in input order."""
+        x_min = np.arange(20)[::-1] * 20.0
+        predictions = np.column_stack(
+            [
+                x_min,
+                np.zeros(20),
+                x_min + 10.0,
+                np.full(20, 10.0),
+                np.full(20, 0.5),
+                np.zeros(20),
+            ]
+        )
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert np.array_equal(result, predictions)
+
+    @pytest.mark.parametrize("confidence", [-0.5, np.nan, np.inf, -np.inf])
+    def test_rejects_negative_or_non_finite_confidence(self, confidence: float) -> None:
+        """A negative, NaN or infinite confidence raises instead of fusing a bad box."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [1.0, 1.0, 11.0, 11.0, confidence, 0.0],
+            ]
+        )
+        with pytest.raises(ValueError, match="must be finite and non-negative"):
+            box_weighted_box_fusion(predictions, iou_threshold=0.5)
+
+    def test_zero_confidence_box_adds_no_weight_to_cluster(self) -> None:
+        """A zero-confidence box is accepted and joins without moving the cluster."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.8, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.0, 0.0],
+            ]
+        )
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert np.allclose(result, [[0.0, 0.0, 10.0, 10.0, 0.4, 0.0]])
+
+    @pytest.mark.parametrize(
+        "predictions",
+        [
+            pytest.param(np.empty((0, 6)), id="empty-input"),
+            pytest.param(np.array([[0.0, 0.0, 10.0, 10.0, 0.9, 0.0]]), id="single-box"),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [0.0, 0.0, 10.0, 10.0, 0.8, 1.0],
+                    ]
+                ),
+                id="one-box-per-class",
+            ),
+            pytest.param(
+                np.array(
+                    [
+                        [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                        [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+                    ]
+                ),
+                id="overlapping-boxes",
+            ),
+        ],
+    )
+    def test_rejects_invalid_overlap_metric(self, predictions: np.ndarray) -> None:
+        """An unknown overlap metric raises even when no overlap is ever computed."""
+        with pytest.raises(ValueError, match="Invalid value"):
+            box_weighted_box_fusion(
+                predictions,
+                overlap_metric="bogus",  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize(
+        "predictions",
+        [
+            pytest.param(np.zeros((2, 4)), id="four-columns"),
+            pytest.param(np.zeros((2, 7)), id="seven-columns"),
+            pytest.param(
+                np.array([0.0, 0.0, 10.0, 10.0, 0.9, 0.0]), id="one-dimensional-row"
+            ),
+            pytest.param(np.zeros((1, 2, 6)), id="three-dimensional"),
+            pytest.param(np.empty((0,)), id="empty-one-dimensional"),
+            pytest.param(np.empty((0, 4)), id="empty-four-columns"),
+        ],
+    )
+    def test_rejects_predictions_without_five_or_six_columns(
+        self, predictions: np.ndarray
+    ) -> None:
+        """Predictions not shaped (n, 5) or (n, 6) raise a clear ValueError."""
+        with pytest.raises(ValueError, match=r"must have shape \(n, 5\) or \(n, 6\)"):
+            box_weighted_box_fusion(predictions, iou_threshold=0.5)
+
+    @pytest.mark.parametrize("box_count", [0, 2])
+    @pytest.mark.parametrize("column_count", [5, 6])
+    def test_keeps_column_count_of_valid_predictions(
+        self, box_count: int, column_count: int
+    ) -> None:
+        """Empty and non-empty (n, 5) and (n, 6) predictions keep their column count."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+            ]
+        )[:box_count, :column_count]
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert result.shape[1] == column_count
+
+    @pytest.mark.parametrize(
+        ("dtype", "expected_dtype"),
+        [
+            pytest.param(np.float32, np.float32, id="float32-stays-float32"),
+            pytest.param(np.float64, np.float64, id="float64-stays-float64"),
+            pytest.param(np.int16, np.float32, id="int16-becomes-float32"),
+            pytest.param(np.int64, np.float64, id="int64-becomes-float64"),
+        ],
+    )
+    @pytest.mark.parametrize("box_count", [0, 2])
+    def test_output_dtype_is_same_for_empty_and_fused_input(
+        self, dtype: type, expected_dtype: type, box_count: int
+    ) -> None:
+        """Float input keeps its dtype and integer input turns float, empty or not."""
+        predictions: np.ndarray = np.array(
+            [
+                [0, 0, 10, 10, 1, 0],
+                [1, 1, 11, 11, 1, 0],
+            ],
+            dtype=dtype,
+        )[:box_count]
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert result.dtype == expected_dtype
+
+    def test_float32_input_fuses_to_weighted_box_and_mean_score(self) -> None:
+        """Float32 input fuses to the confidence-weighted box and the mean score."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [1.0, 1.0, 11.0, 11.0, 0.8, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        expected_result = np.array(
+            [[0.8 / 1.7, 0.8 / 1.7, 17.8 / 1.7, 17.8 / 1.7, 0.85, 0.0]]
+        )
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert np.allclose(result, expected_result)
+
+    def test_float32_scores_tied_after_rounding_keep_class_order(self) -> None:
+        """Scores that tie only once rounded to float32 still come back by class id."""
+        score = np.float32(0.5)
+        score_above = np.nextafter(score, np.float32(1.0))
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, score, 1.0],
+                [0.0, 0.0, 10.0, 10.0, score_above, 1.0],
+                [50.0, 50.0, 60.0, 60.0, score, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        expected_result = np.array(
+            [
+                [50.0, 50.0, 60.0, 60.0, 0.5, 0.0],
+                [0.0, 0.0, 10.0, 10.0, 0.5, 1.0],
+            ],
+            dtype=np.float32,
+        )
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+        assert np.array_equal(result, expected_result)
+
+    @pytest.mark.parametrize(
+        ("predictions", "expected_result"),
+        [
+            pytest.param(
+                [
+                    [0.0, 0.0, 100.0, 100.0, 1e308, 0.0],
+                    [5.0, 5.0, 105.0, 105.0, 1e308, 0.0],
+                ],
+                [[2.5, 2.5, 102.5, 102.5, 1e308, 0.0]],
+                id="equal-huge-scores-average-shifted-boxes",
+            ),
+            pytest.param(
+                [
+                    [0.0, 0.0, 10.0, 10.0, 1e308, 0.0],
+                    [1.0, 1.0, 11.0, 11.0, 1e308, 0.0],
+                ],
+                [[0.5, 0.5, 10.5, 10.5, 1e308, 0.0]],
+                id="equal-huge-scores-average-unit-shift",
+            ),
+            pytest.param(
+                [
+                    [0.0, 0.0, 100.0, 100.0, 1e308, 0.0],
+                    [6.0, 6.0, 106.0, 106.0, 5e307, 0.0],
+                ],
+                [[2.0, 2.0, 102.0, 102.0, 7.5e307, 0.0]],
+                id="unequal-huge-scores-keep-weighting",
+            ),
+            pytest.param(
+                [
+                    [0.0, 0.0, 10.0, 10.0, np.finfo(np.float64).max, 0.0],
+                    [0.0, 0.0, 10.0, 10.0, np.finfo(np.float64).max, 0.0],
+                ],
+                [[0.0, 0.0, 10.0, 10.0, np.finfo(np.float64).max, 0.0]],
+                id="largest-finite-score-stays-finite",
+            ),
+        ],
+    )
+    def test_huge_finite_confidences_fuse_without_overflow(
+        self, predictions: list[list[float]], expected_result: list[list[float]]
+    ) -> None:
+        """Scores near the float64 limit fuse to the weighted box and mean score."""
+        predictions_array = np.array(predictions, dtype=np.float64)
+
+        result = box_weighted_box_fusion(predictions_array, iou_threshold=0.5)
+
+        np.testing.assert_allclose(result, expected_result)
+
+    @pytest.mark.parametrize(
+        ("predictions", "threshold", "expected_x"),
+        [
+            pytest.param(
+                [[0.0, 0.0, 1e308, 0.1, 0.125]]
+                + [[8e307, 0.0, 1.6e308, 0.1, 0.125]] * 5,
+                0.1,
+                6.666666666666666e307,
+                id="finite-mean-of-overflowing-offsets",
+            ),
+            pytest.param(
+                [[0.0, 0.0, 1e150, 1.0, 1e308], [1e148, 0.0, 1.01e150, 1.0, 1e-24]],
+                0.5,
+                1e-184,
+                id="representable-offset-with-underflowing-weight",
+            ),
+        ],
+    )
+    def test_retains_weighted_offsets_across_extreme_ranges(
+        self, predictions: list[list[float]], threshold: float, expected_x: float
+    ) -> None:
+        """A representable weighted coordinate neither overflows nor rounds to zero."""
+        result = box_weighted_box_fusion(
+            np.array(predictions, dtype=np.float64), iou_threshold=threshold
+        )
+
+        assert result.shape == (1, 5)
+        assert result[0, 0] == pytest.approx(expected_x, rel=1e-12, abs=0)
+
+    @pytest.mark.parametrize("class_id", [np.nan, np.inf, -np.inf])
+    def test_rejects_non_finite_class_ids(self, class_id: float) -> None:
+        """A NaN or infinite class id raises instead of forming its own fused class."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, class_id],
+                [1.0, 1.0, 11.0, 11.0, 0.8, class_id],
+            ]
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="Class ids passed to box_weighted_box_fusion must be finite",
+        ):
+            box_weighted_box_fusion(predictions, iou_threshold=0.5)
+
+    @pytest.mark.parametrize(
+        "invalid_box",
+        [
+            pytest.param([np.nan, 0.0, 10.0, 10.0], id="nan-coordinate"),
+            pytest.param([0.0, 0.0, np.inf, 10.0], id="infinite-coordinate"),
+            pytest.param([10.0, 0.0, 0.0, 10.0], id="reversed-x-corners"),
+            pytest.param([0.0, 10.0, 10.0, 0.0], id="reversed-y-corners"),
+        ],
+    )
+    def test_rejects_non_finite_or_reversed_boxes(
+        self, invalid_box: list[float]
+    ) -> None:
+        """A box with a non-finite coordinate or reversed corners raises."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 10.0, 10.0, 0.9, 0.0],
+                [*invalid_box, 0.8, 0.0],
+            ]
+        )
+
+        with pytest.raises(
+            ValueError, match="Boxes passed to box_weighted_box_fusion must have finite"
+        ):
+            box_weighted_box_fusion(predictions, iou_threshold=0.5)
+
+    def test_keeps_zero_width_and_zero_height_boxes(self) -> None:
+        """Degenerate boxes with equal corners are accepted and returned unfused."""
+        predictions = np.array(
+            [
+                [0.0, 0.0, 0.0, 10.0, 0.9, 0.0],
+                [0.0, 0.0, 10.0, 0.0, 0.8, 0.0],
+            ]
+        )
+
+        result = box_weighted_box_fusion(predictions, iou_threshold=0.5)
+
+        assert np.array_equal(result, predictions)
+
+
+def _nmm_groups(kind: str, rectangles: list[list[int]]) -> list[list[int]]:
+    """Run the NMM grouping for `kind` on pixel rectangles at `iou_threshold=0`.
+
+    Each `[x1, y1, x2, y2]` rectangle covers pixels `x1:x2` by `y1:y2`; masks and
+    oriented boxes are derived from it so every kind sees the same geometry. Confidences
+    descend with the index.
+    """
+    boxes = np.array(rectangles, dtype=np.float32)
+    confidence = np.linspace(0.9, 0.5, len(rectangles), dtype=np.float32)
+    predictions = np.column_stack([boxes, confidence, np.zeros(len(boxes))])
+    if kind == "box":
+        return box_non_max_merge(predictions, iou_threshold=0.0)
+    if kind == "oriented-box":
+        x1, y1, x2, y2 = boxes.T
+        corners = np.stack(
+            [
+                np.stack([x1, y1], axis=1),
+                np.stack([x2, y1], axis=1),
+                np.stack([x2, y2], axis=1),
+                np.stack([x1, y2], axis=1),
+            ],
+            axis=1,
+        )
+        return oriented_box_non_max_merge(predictions, corners, iou_threshold=0.0)
+
+    height = width = int(boxes.max()) + 1
+    masks = np.zeros((len(rectangles), height, width), dtype=bool)
+    for index, (left, top, right, bottom) in enumerate(rectangles):
+        masks[index, top:bottom, left:right] = True
+    if kind == "dense-mask":
+        return mask_non_max_merge(predictions, masks, iou_threshold=0.0)
+    from supervision.detection.compact_mask import CompactMask
+
+    compact_mask = CompactMask.from_dense(
+        masks=masks,
+        xyxy=np.tile([0, 0, width - 1, height - 1], (len(rectangles), 1)),
+        image_shape=(height, width),
+    )
+    return mask_non_max_merge(predictions, compact_mask, iou_threshold=0.0)
+
+
+class TestNonMaxMergeZeroThreshold:
+    """Non-max merge at `iou_threshold=0` groups only detections that overlap."""
+
+    @pytest.mark.parametrize(
+        "kind", ["box", "dense-mask", "compact-mask", "oriented-box"]
+    )
+    @pytest.mark.parametrize(
+        ("rectangles", "expected_groups"),
+        [
+            pytest.param(
+                [[0, 0, 10, 10], [100, 100, 110, 110], [200, 200, 210, 210]],
+                [[0], [1], [2]],
+                id="disjoint-stay-separate",
+            ),
+            pytest.param(
+                [[0, 0, 10, 10], [10, 0, 20, 10]],
+                [[0], [1]],
+                id="shared-edge-stays-separate",
+            ),
+            pytest.param(
+                [[0, 0, 10, 10], [9, 9, 19, 19]],
+                [[0, 1]],
+                id="one-pixel-overlap-merges",
+            ),
+        ],
+    )
+    def test_groups_only_overlapping_detections(
+        self, kind: str, rectangles: list[list[int]], expected_groups: list[list[int]]
+    ) -> None:
+        """At threshold zero only pairs with positive overlap share a group."""
+        groups = _nmm_groups(kind, rectangles)
+
+        assert sorted(sorted(group) for group in groups) == expected_groups
