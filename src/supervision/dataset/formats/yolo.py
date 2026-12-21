@@ -6,6 +6,8 @@ import warnings
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from itertools import pairwise
+from functools import partial
+from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -40,6 +42,9 @@ from supervision.io.file import (
     save_text_file,
     save_yaml_file,
 )
+from supervision.dataset.utils import _image_file_resolution_wh
+# from supervision.utils.image import load_image_shape_quick
+
 
 if TYPE_CHECKING:
     from supervision.dataset.core import DetectionDataset
@@ -544,11 +549,29 @@ def _drop_keypoints(lines: list[str], pose_value_count: int) -> list[str]:
         else:
             kept.append(line)
     return kept
+def _relative_image_path(image_path: str, image_directory_name="images"):
+    """
+    Returns the relative path starting from a directory name.
+
+    Default image base directory is "images"
+    """
+    images_dirname = os.path.sep + image_directory_name + os.path.sep
+    relative_path_image = image_path.split(images_dirname)[-1]
+    return relative_path_image
 
 
 def _image_name_to_annotation_name(image_name: str) -> str:
-    base_name, _ = os.path.splitext(image_name)
-    return base_name + ".txt"
+    """
+    Returns the yolo-style annotation path.
+
+    Note that ultralytics finds annotations by replacing "/images/" with "/annotations/"
+    For nested image directories, the annotations should be stored in a nested
+    directory as well.
+    """
+    relative_path_image = _relative_image_path(image_name)
+    base_name, _ = os.path.splitext(relative_path_image)
+    relative_path_annotation = base_name + ".txt"
+    return relative_path_annotation
 
 
 def _parse_class_id(value: str) -> int:
@@ -1226,19 +1249,19 @@ def save_yolo_annotations(
     ignore_crowd: bool = True,
     merge_segments: bool = True,
 ) -> None:
+    Path(annotations_directory_path).mkdir(parents=True, exist_ok=True)
     """Save dataset annotations in YOLO format.
 
     Args:
         dataset: The dataset whose annotations are saved.
         annotations_directory_path: Path to the directory where annotation
             ``.txt`` files are written; created automatically if absent.
-        min_image_area_percentage: Minimum area of each mask contour, relative to
-            the mask's height times width. This limit is skipped when the mask
-            yields just one valid contour. Ignored when ``is_obb=True``.
-        max_image_area_percentage: Maximum area of each mask contour, relative to
-            the mask's height times width. Contours are filtered one by one, before
-            ``merge_segments`` joins them, so a detection written with several
-            contours can exceed this limit in total. Ignored when ``is_obb=True``.
+        min_image_area_percentage: Minimum detection area as a fraction of the
+            image area; smaller detections are omitted. Ignored when
+            ``is_obb=True``.
+        max_image_area_percentage: Maximum detection area as a fraction of the
+            image area; larger detections are omitted. Ignored when
+            ``is_obb=True``.
         approximation_percentage: Fraction of polygon points removed during
             contour approximation when saving mask annotations. Ignored when
             ``is_obb=True``.
@@ -1260,7 +1283,7 @@ def save_yolo_annotations(
         ```pycon
         >>> from supervision.dataset.core import DetectionDataset
         >>> from supervision.dataset.formats.yolo import save_yolo_annotations
-        >>> dataset = DetectionDataset(classes=["cat"], images=[], annotations={})
+        >>> dataset = DetectionDataset(classes=["cat"], images={}, annotations={})
         >>> save_yolo_annotations(dataset, "/tmp/labels")
 
         ```
@@ -1275,21 +1298,15 @@ def save_yolo_annotations(
         key=lambda image_path: _image_name_to_annotation_name(Path(image_path).name),
         output_kind="YOLO annotation",
     )
-    Path(annotations_directory_path).mkdir(parents=True, exist_ok=True)
-    for image_path, image, annotation in tqdm(
-        dataset,
+    with tqdm(
         total=len(dataset),
         desc="Saving YOLO annotations",
         disable=not show_progress,
-    ):
-        image_name = Path(image_path).name
-        yolo_annotations_name = _image_name_to_annotation_name(image_name=image_name)
-        yolo_annotations_path = os.path.join(
-            annotations_directory_path, yolo_annotations_name
-        )
-        lines = detections_to_yolo_annotations(
-            detections=annotation,
-            image_shape=image.shape,
+    ) as progress_bar:
+        worker = partial(
+            save_yolo_annotation,
+            dataset=dataset,
+            annotations_directory_path=annotations_directory_path,
             min_image_area_percentage=min_image_area_percentage,
             max_image_area_percentage=max_image_area_percentage,
             approximation_percentage=approximation_percentage,
@@ -1297,10 +1314,52 @@ def save_yolo_annotations(
             ignore_crowd=ignore_crowd,
             merge_segments=merge_segments,
         )
-        export_ids = getattr(dataset, "_yolo_export_class_ids", None)
-        if export_ids is not None:
-            lines = _remap_yolo_export_lines(lines, export_ids)
-        save_text_file(lines=lines, file_path=yolo_annotations_path)
+
+        def _save_and_update(index: int) -> None:
+            worker(index)
+            progress_bar.update(1)
+
+        with ThreadPool() as pool:
+            pool.map(_save_and_update, range(len(dataset)))
+    return
+
+
+def save_yolo_annotation(
+    index: int,
+    dataset: DetectionDataset,
+    annotations_directory_path: str,
+    min_image_area_percentage: float = 0.0,
+    max_image_area_percentage: float = 1.0,
+    approximation_percentage: float = 0.75,
+    is_obb: bool = False,
+    ignore_crowd: bool = True,
+    merge_segments: bool = True,
+) -> None:
+    image_path = dataset.image_paths[index]
+    width, height = _image_file_resolution_wh(str(image_path))
+    annotation = dataset.annotations[image_path]
+
+    yolo_annotations_path_rel = _image_name_to_annotation_name(image_name=image_path)
+    yolo_annotations_path_abs = (
+        Path(annotations_directory_path) / yolo_annotations_path_rel
+    )
+    yolo_annotations_path_abs.parent.mkdir(exist_ok=True, parents=True)
+    lines = detections_to_yolo_annotations(
+        detections=annotation,
+        image_shape=(height, width),
+        min_image_area_percentage=min_image_area_percentage,
+        max_image_area_percentage=max_image_area_percentage,
+        approximation_percentage=approximation_percentage,
+        is_obb=is_obb,
+        ignore_crowd=ignore_crowd,
+        merge_segments=merge_segments,
+    )
+    export_ids = getattr(dataset, "_yolo_export_class_ids", None)
+    if export_ids is not None:
+        lines = _remap_yolo_export_lines(lines, export_ids)
+    save_text_file(lines=lines, file_path=yolo_annotations_path_abs)
+    return
+
 
 
 def save_data_yaml(data_yaml_path: str, classes: list[str]) -> None:

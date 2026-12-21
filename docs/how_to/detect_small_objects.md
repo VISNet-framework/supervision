@@ -355,6 +355,32 @@ Modifying the input resolution of images before detection can enhance small obje
         scene=annotated_image, detections=detections)
     ```
 
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6 12" }
+    import cv2
+    import numpy as np
+    import supervision as sv
+    from rfdetr.detr import RFDETRSegMedium
+
+    model = RFDETRSegMedium()
+    image = cv2.imread("<SOURCE_IMAGE_PATH>")
+
+    def callback(image_slice: np.ndarray) -> sv.Detections:
+        return model.predict(image_slice[:, :, ::-1])
+
+    slicer = sv.InferenceSlicer(callback = callback)
+    detections = slicer(image)
+
+    mask_annotator = sv.MaskAnnotator()
+    label_annotator = sv.LabelAnnotator()
+
+    annotated_image = mask_annotator.annotate(
+        scene=image, detections=detections)
+    annotated_image = label_annotator.annotate(
+        scene=annotated_image, detections=detections)
+    ```
+
 === "Inference"
 
     ```{ .py hl_lines="6 13 16 19-20" }

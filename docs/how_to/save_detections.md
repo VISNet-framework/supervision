@@ -107,6 +107,22 @@ To save detections to a `.CSV` file, open our [`sv.CSVSink`](https://supervision
             sink.append(detections, {})
     ```
 
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6 10" }
+    import supervision as sv
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium()
+    frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
+
+    with sv.CSVSink("<TARGET_CSV_PATH>") as sink:
+        for frame in frames_generator:
+
+            detections = model.predict(frame[:, :, ::-1])
+            sink.append(detections, {})
+    ```
+
 === "Inference"
 
     ```{ .py hl_lines="7 12" }
@@ -197,6 +213,22 @@ The CSV columns are fixed by the first appended batch that contains detections. 
             sink.append(detections, {"frame_index": frame_index})
     ```
 
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6 10" }
+    import supervision as sv
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium()
+    frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
+
+    with sv.CSVSink("<TARGET_CSV_PATH>") as sink:
+        for frame_index, frame in enumerate(frames_generator):
+
+            detections = model.predict(frame[:, :, ::-1])
+            sink.append(detections, {"frame_index": frame_index})
+    ```
+
 === "Inference"
 
     ```{ .py hl_lines="8 12" }
@@ -268,6 +300,22 @@ The CSV columns are fixed by the first appended batch that contains detections. 
 ## Save Detections as JSON
 
 If you prefer to save the result in a `.JSON` file instead of a `.CSV` file, all you need to do is replace [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.csv_sink.CSVSink) with [`sv.JSONSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.json_sink.JSONSink).
+
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6" }
+    import supervision as sv
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium()
+    frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
+
+    with sv.JSONSink("<TARGET_JSON_PATH>") as sink:
+        for frame_index, frame in enumerate(frames_generator):
+
+            detections = model.predict(frame[:, :, ::-1])
+            sink.append(detections, {"frame_index": frame_index})
+    ```
 
 === "RF-DETR"
 

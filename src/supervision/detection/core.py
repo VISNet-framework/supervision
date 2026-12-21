@@ -125,6 +125,9 @@ from supervision.detection.shapes.native_obb import (
     _parse_ordinary_fallback,
     _try_parse_native_obb_result,
 )
+from supervision.detection.tools.darwin import (
+    darwin_annotations_to_detections_dict,
+)
 from supervision.geometry.core import Position
 from supervision.utils.internal import (
     SupervisionWarnings,
@@ -136,6 +139,31 @@ from supervision.validators import (
     _validate_detections_fields,
     _validate_resolution,
 )
+
+if TYPE_CHECKING:
+    from supervision.key_points.core import KeyPoints
+
+#: VLM parsers taking a string result and returning `(xyxy, class_id, class_name)`.
+_VLM_BOX_PARSERS: dict[VLM, Callable[..., tuple[Any, Any, Any]]] = {
+    VLM.PALIGEMMA: from_paligemma,
+    VLM.QWEN_2_5_VL: from_qwen_2_5_vl,
+    VLM.QWEN_3_VL: from_qwen_3_vl,
+    VLM.DEEPSEEK_VL_2: from_deepseek_vl_2,
+    VLM.GOOGLE_GEMINI_2_0: from_google_gemini_2_0,
+}
+
+#: VLM parsers taking a string result and additionally returning `confidence` and
+#: `mask`, as `(xyxy, class_id, class_name, confidence, mask)`.
+_VLM_SEGMENTATION_PARSERS: dict[VLM, Callable[..., tuple[Any, Any, Any, Any, Any]]] = {
+    VLM.GOOGLE_GEMINI_2_5: from_google_gemini_2_5,
+    VLM.GOOGLE_GEMINI_3_5: from_google_gemini_3_5,
+    VLM.GOOGLE_GEMINI_3_6: from_google_gemini_3_6,
+    VLM.GOOGLE_GEMINI_3_7: from_google_gemini_3_7,
+}
+
+#: VLMs whose parsers report no per-detection score, so `Detections.from_vlm` fills
+#: `confidence` with an all-ones array to keep the field populated.
+_VLM_UNIT_CONFIDENCE: frozenset[VLM] = frozenset({VLM.QWEN_2_5_VL, VLM.QWEN_3_VL})
 
 if TYPE_CHECKING:
     from supervision.key_points.core import KeyPoints
@@ -180,6 +208,21 @@ class Detections:
         conversion step is needed. Segmentation models such as `RFDETRSegSmall`
         also fill `detections.mask`, so the result works with
         :class:`~supervision.annotators.core.MaskAnnotator` as is.
+
+        ```python
+        from supervision import _cv2 as cv2
+        import supervision as sv
+        from rfdetr import RFDETRMedium
+
+        model = RFDETRMedium()
+        image = cv2.imread("<SOURCE_IMAGE_PATH>")
+        detections = model.predict(image[:, :, ::-1])
+        ```
+
+    === "RF-DETR"
+
+        [RF-DETR](https://github.com/roboflow/rf-detr)'s `predict` method returns a
+        `sv.Detections` object directly, so no conversion step is needed.
 
         ```python
         from supervision import _cv2 as cv2
@@ -355,6 +398,37 @@ class Detections:
                 is_metadata_equal(self.metadata, other.metadata),
             ]
         )
+
+    @classmethod
+    def from_darwin(
+        cls,
+        json_name: str,
+        with_masks: bool,
+        classes: list[str],
+        with_ellipse_as: str | None = None,
+        with_track_ids: bool = False,
+        skip_unknown_classes: bool = True,
+        metadata: dict = {},
+        use_compact_mask: bool = False,
+    ) -> Detections:
+        result_dict = darwin_annotations_to_detections_dict(
+            json_name=json_name,
+            with_masks=with_masks,
+            classes=classes,
+            with_ellipse_as=with_ellipse_as,
+            with_track_ids=with_track_ids,
+            skip_unknown_classes=skip_unknown_classes,
+            metadata=metadata,
+            use_compact_mask=use_compact_mask,
+        )
+        if len(result_dict["xyxy"]) == 0:
+            obj = cls.empty()
+            if "data" in result_dict:
+                obj.data = result_dict["data"]
+            if "metadata" in result_dict:
+                obj.metadata = result_dict["metadata"]
+            return obj
+        return cls(**result_dict)
 
     @classmethod
     def from_yolov5(cls, yolov5_results: Any) -> Detections:
@@ -3630,10 +3704,30 @@ class Detections:
                 "Detections confidence must be given for NMS to be executed."
             )
 
-        strategy = resolve_overlap_strategy(self, overlap_on)
-        indices = strategy.nms_keep_mask(
-            self, class_agnostic, threshold, overlap_metric
-        )
+        predictions = self._build_nms_predictions(class_agnostic, "NMS")
+
+        if self.mask is not None:
+            indices = mask_non_max_suppression(
+                predictions=predictions,
+                masks=self.mask,
+                iou_threshold=threshold,
+                overlap_metric=overlap_metric,
+            )
+        elif ORIENTED_BOX_COORDINATES in self.data:
+            indices = oriented_box_non_max_suppression(
+                predictions=predictions,
+                oriented_boxes=np.asarray(
+                    self.data[ORIENTED_BOX_COORDINATES], dtype=np.float32
+                ),
+                iou_threshold=threshold,
+                overlap_metric=overlap_metric,
+            )
+        else:
+            indices = box_non_max_suppression(
+                predictions=predictions,
+                iou_threshold=threshold,
+                overlap_metric=overlap_metric,
+            )
 
         return self.select(indices)
 
@@ -3850,47 +3944,30 @@ class Detections:
                 "Detections confidence must be given for NMM to be executed."
             )
 
-        strategy = resolve_overlap_strategy(self, overlap_on)
-        merge_groups = strategy.nmm_groups(
-            self, class_agnostic, threshold, overlap_metric
-        )
+        predictions = self._build_nms_predictions(class_agnostic, "NMM")
 
-        # Fast path: assemble merged rows from selections when every column is plain.
-        if (
-            # Base class with no mask or a row-mergeable one: subclasses and other
-            # mask layouts take the per-group path.
-            type(self) is Detections
-            and _has_row_mergeable_mask(self.mask)
-            # Plain containers, no oriented boxes; the row path is axis-aligned only.
-            and type(self.metadata) is dict
-            and type(self.data) is dict
-            and ORIENTED_BOX_COORDINATES not in self.data
-            and NATIVE_OBB_DATA_FIELD not in self.data
-            # Float box and score arrays keep the dtypes the per-group merge returns.
-            and type(self.xyxy) is np.ndarray
-            and type(self.confidence) is np.ndarray
-            and self.xyxy.dtype in (np.float32, np.float64)
-            and self.confidence.dtype in (np.float32, np.float64)
-            # Id arrays, if any, in native byte order; row selection copies them as is.
-            and all(
-                type(a) is np.ndarray and a.dtype.isnative
-                for a in (self.class_id, self.tracker_id)
-                if a is not None
+        if self.mask is not None:
+            merge_groups = mask_non_max_merge(
+                predictions=predictions,
+                masks=self.mask,
+                iou_threshold=threshold,
+                overlap_metric=overlap_metric,
             )
-            # Row-selectable data: lists, or non-scalar native-byte-order arrays.
-            and all(
-                type(a) is list
-                or (type(a) is np.ndarray and a.ndim > 0 and a.dtype.isnative)
-                for a in self.data.values()
+        elif ORIENTED_BOX_COORDINATES in self.data:
+            merge_groups = oriented_box_non_max_merge(
+                predictions=predictions,
+                oriented_boxes=np.asarray(
+                    self.data[ORIENTED_BOX_COORDINATES], dtype=np.float32
+                ),
+                iou_threshold=threshold,
+                overlap_metric=overlap_metric,
             )
-            # Full scans, run last: first member matches argmax only for finite scores;
-            # non-finite boxes would poison the area weights.
-            and np.isfinite(self.confidence).all()
-            and np.isfinite(self.xyxy).all()
-            # No groups leaves the empty result to the per-group path.
-            and merge_groups
-        ):
-            return _merge_box_rows(self, merge_groups)
+        else:
+            merge_groups = box_non_max_merge(
+                predictions=predictions,
+                iou_threshold=threshold,
+                overlap_metric=overlap_metric,
+            )
 
         result: list[Detections] = []
         for merge_group in merge_groups:
@@ -4804,224 +4881,33 @@ def _merge_obb_corners(
         corners_list: List of (4, 2) corner arrays. First is the winner.
 
     Returns:
-        Merged OBB corners as a (4, 2) floating-point array. Its dtype matches
-        floating inputs and is float64 for integer inputs.
+        Merged OBB corners as a (4, 2) float32 array.
     """
-    input_dtype = np.result_type(*[corners.dtype for corners in corners_list])
-    output_dtype = (
-        input_dtype if np.issubdtype(input_dtype, np.floating) else np.float64
-    )
-    origin = corners_list[0][0]
-    stacked = np.concatenate(corners_list, axis=0)
-    # The frame is read off the winner's first edge, and every corner is
-    # translated to the winner's first corner before any float math, so large
-    # integer coordinates stay exact (see `_obb_frame`).
-    cos, sin = seed_frame(corners_list[0])
-    local_corners = corners_to_frame(stacked, origin, cos, sin)
+    all_corners = np.concatenate(corners_list, axis=0).astype(np.float32)
+    # Use winner's first edge to derive orientation angle -- avoids
+    # cv2.minAreaRect surprises (e.g. 90-degree flip for wide rects).
+    winner_edge = corners_list[0][1] - corners_list[0][0]
+    angle = float(np.arctan2(winner_edge[1], winner_edge[0]))
+    cos, sin = float(np.cos(angle)), float(np.sin(angle))
+
+    # De-rotate all corners into the winner's local frame
+    to_local = np.array([[cos, -sin], [sin, cos]], dtype=np.float32)
+    local_corners = all_corners @ to_local
     x_min = float(local_corners[:, 0].min())
     x_max = float(local_corners[:, 0].max())
     y_min = float(local_corners[:, 1].min())
     y_max = float(local_corners[:, 1].max())
 
     # Rotate the enclosing AABB back to world frame
-    merged = frame_to_corners(
+    to_world = np.array([[cos, sin], [-sin, cos]], dtype=np.float32)
+    merged: npt.NDArray[np.floating] = (
         np.array(
             [[x_min, y_min], [x_max, y_min], [x_max, y_max], [x_min, y_max]],
-            dtype=np.float64,
-        ),
-        origin,
-        cos,
-        sin,
-    )
-    return cast(npt.NDArray[np.floating], merged.astype(output_dtype))
-
-
-def _has_row_mergeable_mask(mask: npt.NDArray[np.bool_] | CompactMask | None) -> bool:
-    """Tell whether merge groups with these masks can be assembled as rows.
-
-    :func:`~supervision.detection.core._merge_box_rows` unions the masks of a
-    group into the row of its winner, which it can do for the layouts below.
-
-    Args:
-        mask: The masks of the detections, if any.
-
-    Returns:
-        `True` when there are no masks, when `mask` is a boolean array of
-        exactly the `np.ndarray` type, and when it is exactly a
-        :class:`~supervision.detection.shapes.compact_mask.CompactMask` with
-        int32 crop shapes and offsets. For these, a union written into the
-        selected rows keeps their dtype. `False` for array subclasses, other
-        dtypes and other crop geometry dtypes.
-
-    Example:
-        ```pycon
-        >>> _has_row_mergeable_mask(np.zeros((1, 2, 2), dtype=bool))
-        True
-        >>> _has_row_mergeable_mask(np.zeros((1, 2, 2), dtype=np.uint8))
-        False
-
-        ```
-    """
-    if mask is None:
-        return True
-    if type(mask) is np.ndarray:
-        return mask.dtype == np.bool_
-    return (
-        type(mask) is CompactMask
-        and mask._crop_shapes.dtype == np.int32
-        and mask._offsets.dtype == np.int32
-    )
-
-
-def _merge_box_rows(detections: Detections, groups: list[list[int]]) -> Detections:
-    """Assemble ordinary floating-point box groups with one winner selection.
-
-    The greedy kernels put the highest-scoring member first, including ties.
-    Preserve the original confidence rounding for area-weighted groups. Masks
-    accepted by :func:`~supervision.detection.core._has_row_mergeable_mask` are
-    unioned per group into the winner's row, with no single-row
-    :class:`~supervision.detection.core.Detections` built on the way.
-
-    Args:
-        detections: Axis-aligned boxes with finite scores and coordinates,
-            with or without masks.
-        groups: Non-empty lists of member indices in greedy order.
-
-    Returns:
-        One row per group with the winner's data, the union of its boxes and
-        the union of its masks.
-
-    Raises:
-        ValueError: If a multi-member group has no confidence scores.
-
-    Example:
-        ```pycon
-        >>> boxes = np.array([[0., 0., 8., 8.], [1., 0., 9., 8.]])
-        >>> batch = Detections(xyxy=boxes, confidence=np.array([0.9, 0.7]))
-        >>> _merge_box_rows(batch, [[0, 1]]).xyxy.tolist()
-        [[0.0, 0.0, 9.0, 8.0]]
-
-        ```
-    """
-    winners = np.fromiter((group[0] for group in groups), dtype=np.intp)
-    result = detections.select(winners)
-    # Match the key iteration order of merge_data.
-    if len(result.data) > 1:
-        result.data = {key: result.data[key] for key in set(result.data.keys())}
-    if result.metadata:
-        # Repeated values need not compare equal (for example, scalar NaN).
-        # Preserve both levels of validation, within and between groups.
-        result.metadata = merge_metadata(
-            [
-                merge_metadata([result.metadata] * len(group))
-                if len(group) > 1
-                else result.metadata
-                for group in groups
-            ]
+            dtype=np.float32,
         )
-    merged = np.fromiter((i for i, g in enumerate(groups) if len(g) > 1), dtype=np.intp)
-    if not len(merged):
-        return result
-    sizes = np.fromiter((len(groups[i]) for i in merged), dtype=np.intp)
-    indices = np.fromiter(chain.from_iterable(groups[i] for i in merged), dtype=np.intp)
-    ends = np.cumsum(sizes)
-    starts = ends - sizes
-    boxes = detections.xyxy[indices]
-    result.xyxy[merged, :2] = np.minimum.reduceat(boxes[:, :2], starts, axis=0)
-    result.xyxy[merged, 2:] = np.maximum.reduceat(boxes[:, 2:], starts, axis=0)
-    if detections.confidence is None or result.confidence is None:
-        raise ValueError("Detections confidence must be given for NMM to be executed.")
-    scores = detections.confidence[indices].astype(np.float64, copy=False)
-    corners = boxes.astype(np.float64, copy=False)
-    areas = (corners[:, 2] - corners[:, 0]) * (corners[:, 3] - corners[:, 1])
-    all_weighted = len(merged) == len(groups)
-    for pos, start, end in zip(merged, starts, ends):
-        weights = areas[start:end]
-        total = float(weights.sum())
-        if total > 0:
-            result.confidence[pos] = np.float32(
-                np.dot(weights, scores[start:end]) / total
-            )
-        else:
-            all_weighted = False
-    if all_weighted:
-        result.confidence = result.confidence.astype(np.float32, copy=False)
-    source, target = detections.mask, result.mask
-    if isinstance(source, CompactMask) and isinstance(target, CompactMask):
-        for pos, start, end in zip(merged, starts, ends):
-            members = indices[start:end]
-            # The union only reads its inputs, so the run lengths are borrowed.
-            union = _compact_mask_union(
-                [
-                    CompactMask(
-                        rles=[source._rles[int(member)] for member in members],
-                        crop_shapes=source._crop_shapes[members],
-                        offsets=source._offsets[members],
-                        image_shape=source.image_shape,
-                    )
-                ]
-            )
-            target._rles[pos] = union._rles[0]
-            target._crop_shapes[pos] = union._crop_shapes[0]
-            target._offsets[pos] = union._offsets[0]
-        # Cached crops would still describe the rows as selected.
-        target._cached_crops = None
-    elif source is not None and target is not None:
-        dense_source = cast(npt.NDArray[np.bool_], source)
-        dense_target = cast(npt.NDArray[np.bool_], target)
-        for pos, start, end in zip(merged, starts, ends):
-            # The winner's own mask is already in its row.
-            for member in indices[start + 1 : end]:
-                dense_target[pos] |= dense_source[member]
-    return result
-
-
-def _draw_degenerate_polygon(
-    full_mask: npt.NDArray[np.bool_], polygon: npt.NDArray[np.int32]
-) -> None:
-    """Paint a one- or two-vertex `(N, 2)` polygon into `full_mask` in place.
-
-    :func:`~supervision.detection.shapes.converters.polygon_to_mask` blanks a
-    polygon with fewer than `MIN_POLYGON_POINT_COUNT` vertices, so a single vertex
-    marks its pixel and two vertices draw a line. Any other shape is ignored.
-
-    Args:
-        full_mask: Boolean `(height, width)` mask to update.
-        polygon: Integer vertices with fewer than `MIN_POLYGON_POINT_COUNT` rows, or
-            an array that is not `(N, 2)`.
-
-    Example:
-        ```pycon
-        >>> mask = np.zeros((4, 4), dtype=bool)
-        >>> _draw_degenerate_polygon(mask, np.array([[1, 2]], dtype=np.int32))
-        >>> np.argwhere(mask).tolist()
-        [[2, 1]]
-
-        ```
-    """
-    from supervision import _cv2 as cv2
-
-    # Only `(N, 2)` vertex lists can be drawn; any other shape is skipped.
-    if polygon.ndim != 2 or polygon.shape[1] != 2:
-        return
-    height, width = full_mask.shape
-    # One vertex: mark that single pixel.
-    if polygon.shape[0] == 1:
-        x, y = polygon[0]
-        # Only a vertex inside the frame; a negative index wraps and a large one fails.
-        if 0 <= x < width and 0 <= y < height:
-            full_mask[y, x] = True
-    # Two vertices: draw the line between them.
-    elif polygon.shape[0] == 2:
-        line_mask = np.zeros((height, width), dtype=np.uint8)
-        cv2.line(
-            line_mask,
-            tuple(polygon[0]),
-            tuple(polygon[1]),
-            color=(1,),
-            thickness=1,
-        )
-        np.logical_or(full_mask, line_mask.astype(bool), out=full_mask)
+        @ to_world
+    )
+    return merged
 
 
 def _merge_detection_group(detections: list[Detections]) -> Detections:
@@ -5083,23 +4969,8 @@ def _merge_detection_group(detections: list[Detections]) -> Detections:
 
     # Area-weighted confidence: each box contributes proportionally to its
     # footprint so large overlapping boxes dominate over small slivers.
-    all_xyxy = np.array([d.xyxy[0] for d in detections])
-    # Widen before subtracting: casting wrapped or infinite extents afterwards
-    # cannot recover their areas. Python integers also preserve narrow boxes at
-    # large 64-bit origins, where casting the corners to float64 would lose pixels.
-    area_dtype = (
-        object
-        if np.issubdtype(all_xyxy.dtype, np.integer)
-        else np.promote_types(all_xyxy.dtype, np.float64)
-    )
-    area_coordinates = all_xyxy.astype(area_dtype)
-    widths = np.asarray(
-        area_coordinates[:, 2] - area_coordinates[:, 0], dtype=np.float64
-    )
-    heights = np.asarray(
-        area_coordinates[:, 3] - area_coordinates[:, 1], dtype=np.float64
-    )
-    areas = widths * heights
+    all_xyxy = np.array([d.xyxy[0] for d in detections], dtype=np.float32)
+    areas = (all_xyxy[:, 2] - all_xyxy[:, 0]) * (all_xyxy[:, 3] - all_xyxy[:, 1])
 
     confidence: npt.NDArray[np.floating] | None
     if winner.confidence is not None:
@@ -5202,3 +5073,23 @@ def _validate_fields_both_defined_or_none(
                 f"Field '{attribute}' should be consistently None or not None in both "
                 "Detections."
             )
+
+
+def reorder_detections(detections: Detections, segmentation_order_id: list[int]):
+    """Reorders Detections so that objects with class IDs in segmentation_order_id
+    appear first, in the given order.
+
+    Remaining objects are appended in their original order.
+    """
+    if not segmentation_order_id:
+        return detections
+
+    order = []
+    for class_id in segmentation_order_id:
+        idxs = np.where(detections.class_id == class_id)[0]
+        order.extend(idxs.tolist())
+    # Add any remaining indices not in segmentation_order_id
+    remaining = [i for i in range(len(detections.class_id)) if i not in order]
+    order.extend(remaining)
+    detections = detections[order]
+    return detections

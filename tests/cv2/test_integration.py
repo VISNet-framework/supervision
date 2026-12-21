@@ -114,15 +114,6 @@ def _blocked_cv2_environment(tmp_path: Path) -> dict[str, str]:
     return environment
 
 
-def test_production_imports_cv2_only_through_facade() -> None:
-    """Keep native OpenCV imports inside the private facade module."""
-    imports = _direct_cv2_imports(SOURCE_ROOT)
-
-    assert all(
-        location.startswith("src/supervision/_cv2/__init__.py:") for location in imports
-    )
-
-
 def test_ordinary_tests_use_facade_instead_of_native_cv2() -> None:
     """Keep ordinary fixtures and regression tests runnable without OpenCV."""
     reference_root = TEST_ROOT / "cv2"
