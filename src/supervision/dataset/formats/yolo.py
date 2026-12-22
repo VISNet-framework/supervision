@@ -549,15 +549,13 @@ def _drop_keypoints(lines: list[str], pose_value_count: int) -> list[str]:
         else:
             kept.append(line)
     return kept
-def _relative_image_path(image_path: str, image_directory_name="images"):
-    """
-    Returns the relative path starting from a directory name.
 
-    Default image base directory is "images"
-    """
+
+def _relative_image_path(image_path: str, image_directory_name="images"):
     images_dirname = os.path.sep + image_directory_name + os.path.sep
-    relative_path_image = image_path.split(images_dirname)[-1]
-    return relative_path_image
+    if images_dirname not in image_path:
+        return os.path.basename(image_path)
+    return image_path.split(images_dirname)[-1]
 
 
 def _image_name_to_annotation_name(image_name: str) -> str:

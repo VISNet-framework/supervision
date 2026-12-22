@@ -1,12 +1,12 @@
 import os
 from pathlib import Path
 
-import cv2
 import numpy as np
 import tqdm
 
+from supervision import _cv2 as cv2
 from supervision.detection.core import Detections, reorder_detections
-from supervision.detection.tools.transformers import (
+from supervision.detection.inference.transformers import (
     process_transformers_v5_panoptic_segmentation_result,
 )
 from supervision.detection.shapes.converters import masks_to_semantic_mask

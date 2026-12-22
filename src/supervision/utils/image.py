@@ -11,6 +11,7 @@ from supervision.image.ops import (
     scale_image,
     tint_image,
 )
+from supervision.dataset.utils import load_image_shape_quick
 from supervision.image.sink import (
     ImageSink,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "grayscale_image",
     "letterbox_image",
     "load_image_from_url",
+    "load_image_shape_quick",
     "resize_image",
     "scale_image",
     "tint_image",

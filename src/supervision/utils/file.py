@@ -6,7 +6,9 @@ from supervision.io import file as _target
 from supervision.io.file import (
     SUPERVISION_CACHE_DIR,
     NumpyJsonEncoder,
+    find_valid_images_and_annotations,
     list_files_with_extensions,
+    list_files_with_extensions_recursively,
     read_json_file,
     read_txt_file,
     read_yaml_file,
@@ -19,7 +21,9 @@ from supervision.utils.internal import _DEPRECATION_WARNING_STREAM
 __all__ = [
     "SUPERVISION_CACHE_DIR",
     "NumpyJsonEncoder",
+    "find_valid_images_and_annotations",
     "list_files_with_extensions",
+    "list_files_with_extensions_recursively",
     "read_json_file",
     "read_txt_file",
     "read_yaml_file",

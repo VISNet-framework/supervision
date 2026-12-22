@@ -6,7 +6,6 @@ from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import cv2
 import numpy as np
 import tqdm
 
@@ -390,6 +389,8 @@ def _detection_xyxyxyxy_to_darwin_ellipse(xyxyxyxy):
         raise ValueError("xyxyxyxy must be a list of 4 [x, y] points.")
 
     # Use OpenCV to fit a rotated rectangle, then extract ellipse parameters
+    import cv2
+
     (cx, cy), (w, h), angle_deg = cv2.minAreaRect(pts)
 
     # OpenCV angle is in degrees, and refers to the rectangle's orientation

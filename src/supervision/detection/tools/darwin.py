@@ -5,15 +5,15 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from functools import partial
 
-import cv2
 import numpy as np
 import numpy.typing as npt
 
+from supervision import _cv2 as cv2
 from supervision.config import (
     ORIENTED_BOX_COORDINATES,
 )
-from supervision.detection.compact_mask import CompactMask
-from supervision.utils.file import (
+from supervision.detection.shapes.compact_mask import CompactMask
+from supervision.io.file import (
     read_json_file,
 )
 
