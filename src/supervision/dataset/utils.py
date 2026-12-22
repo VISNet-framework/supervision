@@ -16,7 +16,7 @@ from unicodedata import normalize
 import numpy as np
 import numpy.typing as npt
 from PIL import ExifTags, Image
-from scipy.spatial import KDTree
+from scipy.spatial import cKDTree
 from tqdm.auto import tqdm
 
 from supervision import _cv2 as cv2
@@ -48,9 +48,8 @@ def _image_file_resolution_wh(image_path: str) -> tuple[int, int]:
 
 
 def load_image_shape_quick(path: str) -> tuple[int, int, int]:
-    """
-    TODO replace with _image_file_resolution_wh
-    For an image path, return image shape (height, width, channels)
+    """TODO replace with _image_file_resolution_wh For an image path, return image shape
+    (height, width, channels)
 
     Loading using Pillow is faster than using opencv, since we don't load the entire
     image.
@@ -83,6 +82,7 @@ def load_image_shape_quick(path: str) -> tuple[int, int, int]:
         ]:
             (height, width) = (width, height)
     return height, width, channels
+
 
 def _validate_flip_idx(flip_idx: object, keypoint_count: int) -> list[int]:
     """Check that a ``flip_idx`` permutes the keypoint indices and return it as ints.
