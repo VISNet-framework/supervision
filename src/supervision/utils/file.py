@@ -5,7 +5,6 @@ import json
 import os
 import tempfile
 import urllib.parse
-from collections.abc import Sequence
 from pathlib import Path
 from shutil import copyfileobj
 from typing import Any
@@ -19,7 +18,8 @@ SUPERVISION_CACHE_DIR = Path(tempfile.gettempdir()) / "supervision"
 
 
 def _normalize_http_url(url: str) -> str:
-    """Validate and normalize an HTTP(S) URL.
+    """
+    Validate and normalize an HTTP(S) URL.
 
     Args:
         url: URL to validate.
@@ -58,7 +58,8 @@ def _normalize_http_url(url: str) -> str:
 def _download_to_file(
     url: str, target: Path, *, timeout: float = 30.0, stream: bool = False
 ) -> None:
-    """Download `url` to `target` atomically using a temporary file and `os.replace`.
+    """
+    Download `url` to `target` atomically using a temporary file and `os.replace`.
 
     Args:
         url: HTTP(S) URL to download.
@@ -105,9 +106,6 @@ def _download_to_file(
 
 class NumpyJsonEncoder(json.JSONEncoder):
     def default(self, obj: Any) -> Any:
-        """Convert supported NumPy values to JSON-compatible Python values."""
-        if isinstance(obj, np.bool_):
-            return bool(obj)
         if isinstance(obj, np.integer):
             return int(obj)
         if isinstance(obj, np.floating):
@@ -118,7 +116,7 @@ class NumpyJsonEncoder(json.JSONEncoder):
 
 
 class ExtendedJSONEncoder(json.JSONEncoder):
-    """Special json encoder for numpy types, paths and datetimes."""
+    """Special json encoder for numpy types, paths and datetimes"""
 
     def default(self, obj: Any) -> Any:
         if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
@@ -135,14 +133,15 @@ class ExtendedJSONEncoder(json.JSONEncoder):
 
 
 def list_files_with_extensions(
-    directory: str | Path, extensions: Sequence[str] | None = None
+    directory: str | Path, extensions: list[str] | None = None
 ) -> list[Path]:
-    """List files in a directory with specified extensions or all files if no extensions
-    are provided.
+    """
+    List files in a directory with specified extensions or
+        all files if no extensions are provided.
 
     Args:
         directory: The directory path as a string or Path object.
-        extensions: A list or tuple of file extensions to filter. Extensions may be
+        extensions: A list of file extensions to filter. Extensions may be
             supplied with or without a leading dot (e.g. ``'jpg'`` and
             ``'.jpg'`` are equivalent). Matching is case-insensitive.
             Multi-part extensions are supported (e.g. ``'tar.gz'``). Pass
@@ -206,8 +205,9 @@ def list_files_with_extensions(
 def list_files_with_extensions_recursively(
     directory: str | Path, extensions: list[str] | None = None
 ) -> list[Path]:
-    """List files in a directory and its subdirectories with specified extensions or all
-    files if no extensions are provided.
+    """
+    list files in a directory and its subdirectories with specified extensions
+        or all files if no extensions are provided.
 
     Args:
         directory (Union[str, Path]): The directory path as a string or Path object.
@@ -235,11 +235,10 @@ def find_valid_images_and_annotations(
     images_extentions: list[str] = ["jpg", "jpeg", "png", "tiff", "tif"],
     annotation_extentions: list[str] = ["json"],
 ) -> tuple[list[Path], list[Path]]:
-    """Find and match valid image files with their corresponding annotation files.
-
+    """
+    Find and match valid image files with their corresponding annotation files.
     If images_directory_path or annotation path is directory will search
-    recursively in the folder. If input is list of paths will only find
-    valid pairs.
+    resurively in the folder. If input is list of paths will only find valid pairs
 
     Args:
         images_directory_path (Path | list[Path]): Directory or list of image paths.
@@ -284,11 +283,9 @@ def find_valid_images_and_annotations(
 
 
 def read_txt_file(file_path: str | Path, skip_empty: bool = False) -> list[str]:
-    """Read a text file and return a list of strings without newline characters.
+    """
+    Read a text file and return a list of strings without newline characters.
     Optionally skip empty lines.
-
-    The file is decoded as UTF-8, whatever the platform's default encoding is, and
-    a leading byte order mark is ignored.
 
     Args:
         file_path: The file path as a string or Path object.
@@ -313,7 +310,7 @@ def read_txt_file(file_path: str | Path, skip_empty: bool = False) -> list[str]:
 
         ```
     """
-    with open(str(file_path), encoding="utf-8-sig") as file:
+    with open(str(file_path)) as file:
         if skip_empty:
             lines = [line.rstrip("\n") for line in file if line.strip()]
         else:
@@ -323,25 +320,21 @@ def read_txt_file(file_path: str | Path, skip_empty: bool = False) -> list[str]:
 
 
 def save_text_file(lines: list[str], file_path: str | Path) -> None:
-    """Write a list of strings to a text file, each string on a new line.
-
-    The file is written as UTF-8, the encoding
-    :func:`~supervision.utils.file.read_txt_file` reads.
+    """
+    Write a list of strings to a text file, each string on a new line.
 
     Args:
         lines: The list of strings to be written to the file.
         file_path: The file path as a string or Path object.
     """
-    with open(str(file_path), "w", encoding="utf-8") as file:
+    with open(str(file_path), "w") as file:
         for line in lines:
             file.write(line + "\n")
 
 
 def read_json_file(file_path: str | Path) -> dict[str, Any]:
-    """Read a json file and return a dict.
-
-    The file is decoded as UTF-8, the encoding JSON files are written in, whatever
-    the platform's default encoding is. A leading byte order mark is ignored.
+    """
+    Read a json file and return a dict.
 
     Args:
         file_path: The file path as a string or Path object.
@@ -363,7 +356,7 @@ def read_json_file(file_path: str | Path) -> dict[str, Any]:
 
         ```
     """
-    with open(str(file_path), encoding="utf-8-sig") as file:
+    with open(str(file_path)) as file:
         data = json.load(file)
     return data  # type: ignore
 
@@ -371,7 +364,8 @@ def read_json_file(file_path: str | Path) -> dict[str, Any]:
 def save_json_file(
     data: dict[str, Any], file_path: str | Path, indent: int = 3
 ) -> None:
-    """Write a dict to a json file.
+    """
+    Write a dict to a json file.
 
     Args:
         data: dict with unique keys and value as pair.
@@ -383,9 +377,8 @@ def save_json_file(
 
 
 def read_yaml_file(file_path: str | Path) -> dict[str, Any]:
-    """Read a yaml file and return a dict.
-
-    The file is decoded as UTF-8, whatever the platform's default encoding is.
+    """
+    Read a yaml file and return a dict.
 
     Args:
         file_path: The file path as a string or Path object.
@@ -393,17 +386,19 @@ def read_yaml_file(file_path: str | Path) -> dict[str, Any]:
     Returns:
         A dict of content information
     """
-    with open(str(file_path), encoding="utf-8") as file:
+    with open(str(file_path)) as file:
         data = yaml.safe_load(file)
     return data  # type: ignore
 
 
 def save_yaml_file(data: dict[str, Any], file_path: str | Path) -> None:
-    """Save a dict to a yaml file.
+    """
+    Save a dict to a yaml file.
 
     Args:
         data: dict with unique keys and value as pair.
         file_path: The file path as a string or Path object.
     """
+
     with open(str(file_path), "w") as outfile:
         yaml.dump(data, outfile, sort_keys=False, default_flow_style=None)

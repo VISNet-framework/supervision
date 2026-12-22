@@ -9,24 +9,18 @@ from PIL import Image
 
 from supervision.config import CLASS_NAME_DATA_FIELD
 from supervision.detection.utils.converters import mask_to_xyxy
-from supervision.utils.internal import _to_numpy
 
 
 def process_transformers_detection_result(
     detection_result: dict[str, Any], id2label: dict[int, str] | None
 ) -> dict[str, Any]:
-    """Process the result of Transformers object detection functions such as
-    `post_process` (v4), `post_process_detection` (v5) and
-    `post_process_grounded_object_detection`.
-
-    Zero-shot detectors name their detections in `text_labels`, which then sets the
-    class names instead of `id2label`. OWL-ViT, OWLv2 and OmDet-Turbo give the index
-    of the matched text query in `labels`, used as the class ID. Grounding DINO gives
-    the matched phrases in `labels` instead, so its class IDs are `None`.
+    """
+    Process the result of Transformers object detection functions such as
+    `post_process` (v4) and `post_process_detection` (v5).
 
     Args:
         detection_result: Dictionary containing detection results with keys
-            'boxes', 'labels', and 'scores', and optionally 'text_labels'.
+            'boxes', 'labels', and 'scores'.
         id2label: A dictionary mapping class IDs to labels,
             typically part of the `transformers` model configuration. If provided, the
             resulting dictionary will include class names.
@@ -35,25 +29,12 @@ def process_transformers_detection_result(
         Processed detection result including bounding boxes, confidence scores,
             class IDs, and data.
     """
-    # Grounding DINO warns on reading `labels`, which repeats its `text_labels`;
-    # the base `dict` lookup reads the entry without that warning.
-    labels = dict.__getitem__(detection_result, "labels")
-    text_labels = detection_result.get("text_labels")
-    if isinstance(labels, list):
-        # Phrases rather than query indices, so there is no class ID to give.
-        class_ids = None
-        phrases = labels if text_labels is None else text_labels
-        data = {CLASS_NAME_DATA_FIELD: np.array(phrases, dtype=str)}
-    else:
-        class_ids = _to_numpy(labels.detach()).astype(int)
-        if text_labels is None:
-            data = append_class_names_to_data(class_ids, id2label, {})
-        else:
-            data = {CLASS_NAME_DATA_FIELD: np.array(text_labels, dtype=str)}
+    class_ids = detection_result["labels"].cpu().detach().numpy().astype(int)
+    data = append_class_names_to_data(class_ids, id2label, {})
 
     return dict(
-        xyxy=_to_numpy(detection_result["boxes"].detach()),
-        confidence=_to_numpy(detection_result["scores"].detach()),
+        xyxy=detection_result["boxes"].cpu().detach().numpy(),
+        confidence=detection_result["scores"].cpu().detach().numpy(),
         class_id=class_ids,
         data=data,
     )
@@ -62,7 +43,8 @@ def process_transformers_detection_result(
 def process_transformers_v4_segmentation_result(
     segmentation_result: dict[str, Any], id2label: dict[int, str] | None
 ) -> dict[str, Any]:
-    """Process the result of Transformers segmentation functions such as
+    """
+    Process the result of Transformers segmentation functions such as
     `post_process_panoptic`, `post_process_segmentation`, and `post_process_instance`
     (v4).
 
@@ -84,14 +66,14 @@ def process_transformers_v4_segmentation_result(
     else:
         boxes = None
         if "boxes" in segmentation_result:
-            boxes = _to_numpy(segmentation_result["boxes"].detach())
-        masks = _to_numpy(segmentation_result["masks"].detach()).astype(bool)
-        class_ids = _to_numpy(segmentation_result["labels"].detach()).astype(int)
+            boxes = segmentation_result["boxes"].cpu().detach().numpy()
+        masks = segmentation_result["masks"].cpu().detach().numpy().astype(bool)
+        class_ids = segmentation_result["labels"].cpu().detach().numpy().astype(int)
 
         return dict(
             xyxy=boxes if boxes is not None else mask_to_xyxy(masks),
             mask=np.squeeze(masks, axis=1) if boxes is not None else masks,
-            confidence=_to_numpy(segmentation_result["scores"].detach()),
+            confidence=segmentation_result["scores"].cpu().detach().numpy(),
             class_id=class_ids,
             data=append_class_names_to_data(class_ids, id2label, {}),
         )
@@ -100,15 +82,15 @@ def process_transformers_v4_segmentation_result(
 def process_transformers_v5_segmentation_result(
     segmentation_result: Any, id2label: dict[int, str] | None
 ) -> dict[str, Any]:
-    """Process the result of Transformers segmentation functions such as
+    """
+    Process the result of Transformers segmentation functions such as
     `post_process_semantic_segmentation`, `post_process_instance_segmentation`, and
     `post_process_panoptic_segmentation` (v5).
 
     Args:
-        segmentation_result: A tensor containing a semantic segmentation map, a
-            dictionary with `segmentation` and `segmentation_scores` for a semantic
-            result, or a dictionary with `segments_info` and `segmentation` for an
-            instance or panoptic result.
+        segmentation_result: Either a dictionary containing segmentation results
+            (`segments_info` and `segmentation`) or a tensor object
+            representing a semantic segmentation map.
         id2label: A dictionary mapping class IDs to labels,
             typically part of the `transformers` model configuration. If provided, the
             resulting dictionary will include class names.
@@ -118,35 +100,25 @@ def process_transformers_v5_segmentation_result(
             scores, class IDs, and data.
     """
     if segmentation_result.__class__.__name__ == "Tensor":
-        semantic_map = segmentation_result
-    elif (
-        "segments_info" not in segmentation_result
-        and "segmentation_scores" in segmentation_result
-    ):
-        semantic_map = segmentation_result["segmentation"]
-    else:
-        return process_transformers_v5_semantic_or_instance_segmentation_result(
-            cast(dict[str, Any], segmentation_result), id2label
+        segmentation_array = segmentation_result.cpu().detach().numpy()
+        return process_transformers_v5_panoptic_segmentation_result(
+            segmentation_array, id2label
         )
-
-    segmentation_array = _to_numpy(semantic_map.detach())
-    return process_transformers_v5_panoptic_segmentation_result(
-        segmentation_array, id2label
+    return process_transformers_v5_semantic_or_instance_segmentation_result(
+        cast(dict[str, Any], segmentation_result), id2label
     )
 
 
 def process_transformers_v5_semantic_or_instance_segmentation_result(
     segmentation_result: dict[str, Any], id2label: dict[int, str] | None
 ) -> dict[str, Any]:
-    """Process the result of Transformers segmentation functions such as
+    """
+    Process the result of Transformers segmentation functions such as
     `post_process_semantic_segmentation` and `post_process_instance_segmentation` (v5).
 
     Args:
         segmentation_result: Dictionary containing segmentation results with keys
-            `segments_info` and `segmentation`. `segmentation` is either a
-            `(height, width)` map of segment ids or, for
-            `post_process_instance_segmentation(return_binary_maps=True)`, a
-            `(num_segments, height, width)` stack of binary maps.
+            `segments_info` and `segmentation`.
         id2label: A dictionary mapping class IDs to labels,
             typically part of the `transformers` model configuration. If provided, the
             resulting dictionary will include class names.
@@ -156,20 +128,11 @@ def process_transformers_v5_semantic_or_instance_segmentation_result(
             scores, class IDs, and data.
     """
     segments_info = segmentation_result["segments_info"]
-    segmentation_array = _to_numpy(segmentation_result["segmentation"].detach())
+    segmentation_array = segmentation_result["segmentation"].cpu().detach().numpy()
     scores = np.array([segment["score"] for segment in segments_info], dtype=float)
     class_ids = np.array([segment["label_id"] for segment in segments_info], dtype=int)
     if len(segments_info) == 0:
-        # An empty binary-map stack is `(0, H, W)`; only its last two axes are the
-        # image, as for a segment-id map.
-        masks = np.empty((0, *segmentation_array.shape[-2:]), dtype=bool)
-    elif segmentation_array.ndim == 3:
-        # Binary maps are stacked in `segments_info` order, so the k-th entry owns
-        # the k-th map. Segment ids cannot index the stack: Mask2Former and
-        # MaskFormer number them from 0, RF-DETR from 1. Reading the maps directly
-        # also keeps pixels shared by overlapping instances, which a segment-id map
-        # drops.
-        masks = segmentation_array.astype(bool)
+        masks = np.empty((0, *segmentation_array.shape), dtype=bool)
     else:
         masks = np.array(
             [segmentation_array == segment["id"] for segment in segments_info]
@@ -188,7 +151,8 @@ def process_transformers_v5_semantic_or_instance_segmentation_result(
 def process_transformers_v4_panoptic_segmentation_result(
     segmentation_result: dict[str, Any], id2label: dict[int, str] | None
 ) -> dict[str, Any]:
-    """Process the result of the Transformers function `post_process_panoptic` (v4).
+    """
+    Process the result of the Transformers function `post_process_panoptic` (v4).
 
     Args:
         segmentation_result: Dictionary containing segmentation results with keys
@@ -203,16 +167,11 @@ def process_transformers_v4_panoptic_segmentation_result(
     """
     segments_info = segmentation_result["segments_info"]
     png_string = segmentation_result["png_string"]
-    class_ids = np.array(
-        [segment["category_id"] for segment in segments_info], dtype=int
-    )
+    class_ids = np.array([segment["category_id"] for segment in segments_info])
     segmentation_array = png_string_to_segmentation_array(png_string=png_string)
-    if len(segments_info) == 0:
-        masks = np.empty((0, *segmentation_array.shape), dtype=bool)
-    else:
-        masks = np.array(
-            [segmentation_array == segment["id"] for segment in segments_info]
-        ).astype(bool)
+    masks = np.array(
+        [segmentation_array == segment["id"] for segment in segments_info]
+    ).astype(bool)
     data = append_class_names_to_data(class_ids, id2label, {})
 
     return dict(
@@ -226,7 +185,8 @@ def process_transformers_v4_panoptic_segmentation_result(
 def process_transformers_v5_panoptic_segmentation_result(
     segmentation_array: npt.NDArray[Any], id2label: dict[int, str] | None
 ) -> dict[str, Any]:
-    """Process a v5 Transformers semantic segmentation tensor.
+    """
+    Process a v5 Transformers semantic segmentation tensor.
 
     Args:
         segmentation_array: Segmentation array where unique values are class IDs.
@@ -250,7 +210,8 @@ def process_transformers_v5_panoptic_segmentation_result(
 
 
 def png_string_to_segmentation_array(png_string: bytes) -> npt.NDArray[Any]:
-    """Convert a PNG byte string to a panoptic segmentation array.
+    """
+    Convert a PNG byte string to a panoptic segmentation array.
 
     Args:
         png_string: A byte string representing the PNG image.
@@ -280,7 +241,8 @@ def append_class_names_to_data(
     id2label: dict[int, str] | None,
     data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Helper function to create or append to a data dictionary with class names if
+    """
+    Helper function to create or append to a data dictionary with class names if
     available.
 
     Args:

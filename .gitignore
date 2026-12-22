@@ -155,9 +155,8 @@ Desktop.ini
 .Trash-*
 
 # local data
-examples/*/data/
+data/
 examples/*/outputs/
-examples/*/*.pt
 !src/supervision/_cv2/data/
 !src/supervision/_cv2/data/*
 *.mp4
@@ -189,5 +188,4 @@ tasks/
 
 output/
 notebooks/
-!docs/notebooks/
 releases/

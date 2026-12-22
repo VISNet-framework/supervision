@@ -11,13 +11,9 @@ from supervision.metrics import (
     Recall,
 )
 
-BucketedMetric = (
-    type[Precision] | type[Recall] | type[F1Score] | type[MeanAverageRecall]
-)
-
 
 @pytest.mark.parametrize(
-    ("cls_metric", "bucket_attr", "score_attrs", "expected"),
+    ("metric_cls", "bucket_attr", "score_attrs", "expected"),
     [
         pytest.param(
             Precision,
@@ -50,11 +46,8 @@ BucketedMetric = (
     ],
 )
 def test_size_bucket_match_is_not_stolen(
-    cls_metric: BucketedMetric,
-    bucket_attr: str,
-    score_attrs: tuple[str, ...],
-    expected: tuple[float, ...],
-) -> None:
+    metric_cls, bucket_attr, score_attrs, expected
+):
     """Bucketed metrics must keep the in-bucket match instead of stealing it."""
     predictions = Detections(
         xyxy=np.array([[0, 0, 90, 90]], dtype=np.float32),
@@ -70,7 +63,7 @@ def test_size_bucket_match_is_not_stolen(
     )
 
     result = (
-        cls_metric(metric_target=MetricTarget.BOXES)
+        metric_cls(metric_target=MetricTarget.BOXES)
         .update(predictions, targets)
         .compute()
     )
@@ -81,17 +74,15 @@ def test_size_bucket_match_is_not_stolen(
         assert getattr(bucket_result, score_attr) == pytest.approx(score_expected)
 
 
-def test_small_bucket_mar_returns_sentinel_without_bucket_targets() -> None:
-    """Bucketed mAR must return `-1` instead of NaN when there is no support."""
+def test_small_bucket_mar_returns_zero_without_bucket_targets() -> None:
+    """Bucketed mAR must return zeros instead of NaN when there is no support."""
     predictions = Detections(
         xyxy=np.array([[0, 0, 31, 31]], dtype=np.float32),
         confidence=np.array([0.9], dtype=np.float32),
         class_id=np.array([0], dtype=np.int32),
     )
-    # 33 x 33 is above the inclusive COCO small range [0, 32²], so the small
-    # bucket has no targets. A 32 x 32 target would count as small.
     targets = Detections(
-        xyxy=np.array([[0, 0, 33, 33]], dtype=np.float32),
+        xyxy=np.array([[0, 0, 32, 32]], dtype=np.float32),
         class_id=np.array([0], dtype=np.int32),
     )
 
@@ -102,10 +93,10 @@ def test_small_bucket_mar_returns_sentinel_without_bucket_targets() -> None:
     )
 
     assert result.small_objects is not None
-    np.testing.assert_allclose(result.small_objects.recall_scores, np.full(3, -1.0))
-    assert result.small_objects.mAR_at_1 == -1.0
-    assert result.small_objects.mAR_at_10 == -1.0
-    assert result.small_objects.mAR_at_100 == -1.0
+    np.testing.assert_allclose(result.small_objects.recall_scores, np.zeros(3))
+    assert result.small_objects.mAR_at_1 == 0.0
+    assert result.small_objects.mAR_at_10 == 0.0
+    assert result.small_objects.mAR_at_100 == 0.0
 
 
 def test_medium_bucket_mar_counts_global_rank_budget() -> None:
@@ -136,7 +127,7 @@ def test_medium_bucket_mar_counts_global_rank_budget() -> None:
 
 
 @pytest.mark.parametrize(
-    ("cls_metric", "bucket_attrs", "score_attrs"),
+    ("metric_cls", "bucket_attrs", "score_attrs"),
     [
         pytest.param(
             Precision,
@@ -165,10 +156,8 @@ def test_medium_bucket_mar_counts_global_rank_budget() -> None:
     ],
 )
 def test_perfect_detector_scores_full_marks_in_every_bucket(
-    cls_metric: BucketedMetric,
-    bucket_attrs: tuple[str, ...],
-    score_attrs: tuple[str, ...],
-) -> None:
+    metric_cls, bucket_attrs, score_attrs
+):
     """Bucketed metrics must score a perfect detector 1.0 in every bucket."""
     xyxy = np.array(
         [[0, 0, 50, 50], [100, 100, 250, 250]],
@@ -185,7 +174,7 @@ def test_perfect_detector_scores_full_marks_in_every_bucket(
     )
 
     result = (
-        cls_metric(metric_target=MetricTarget.BOXES)
+        metric_cls(metric_target=MetricTarget.BOXES)
         .update(predictions, targets)
         .compute()
     )
@@ -198,15 +187,15 @@ def test_perfect_detector_scores_full_marks_in_every_bucket(
 
 
 @pytest.mark.parametrize(
-    ("cls_metric", "score_attr", "overall_expected"),
+    ("metric_cls", "score_attr", "overall_expected"),
     [
         pytest.param(Precision, "precision_at_50", 0.5, id="precision"),
         pytest.param(F1Score, "f1_50", 2 / 3, id="f1"),
     ],
 )
 def test_unmatched_out_of_bucket_prediction_does_not_penalize_bucket(
-    cls_metric: BucketedMetric, score_attr: str, overall_expected: float
-) -> None:
+    metric_cls, score_attr, overall_expected
+):
     """A stray large false positive lowers overall scores, not the medium bucket."""
     predictions = Detections(
         xyxy=np.array(
@@ -222,7 +211,7 @@ def test_unmatched_out_of_bucket_prediction_does_not_penalize_bucket(
     )
 
     result = (
-        cls_metric(metric_target=MetricTarget.BOXES)
+        metric_cls(metric_target=MetricTarget.BOXES)
         .update(predictions, targets)
         .compute()
     )
@@ -233,7 +222,7 @@ def test_unmatched_out_of_bucket_prediction_does_not_penalize_bucket(
 
 
 @pytest.mark.parametrize(
-    ("cls_metric", "score_attr"),
+    ("metric_cls", "score_attr"),
     [
         pytest.param(Precision, "precision_at_50", id="precision"),
         pytest.param(Recall, "recall_at_50", id="recall"),
@@ -241,7 +230,7 @@ def test_unmatched_out_of_bucket_prediction_does_not_penalize_bucket(
     ],
 )
 def test_explicit_area_metadata_controls_bucket_assignment(
-    cls_metric: type, score_attr: str
+    metric_cls: type, score_attr: str
 ) -> None:
     """Explicit area metadata controls bucket assignment for scoring metrics."""
     box = np.array([[0, 0, 10, 10]], dtype=np.float32)
@@ -257,7 +246,7 @@ def test_explicit_area_metadata_controls_bucket_assignment(
     )
 
     result = (
-        cls_metric(metric_target=MetricTarget.BOXES)
+        metric_cls(metric_target=MetricTarget.BOXES)
         .update(predictions, targets)
         .compute()
     )
@@ -269,7 +258,7 @@ def test_explicit_area_metadata_controls_bucket_assignment(
 
 
 @pytest.mark.parametrize(
-    ("cls_metric", "score_attr"),
+    ("metric_cls", "score_attr"),
     [
         pytest.param(Precision, "precision_at_50", id="precision"),
         pytest.param(Recall, "recall_at_50", id="recall"),
@@ -277,7 +266,7 @@ def test_explicit_area_metadata_controls_bucket_assignment(
     ],
 )
 def test_mask_bucket_ignores_out_of_bucket_predictions(
-    cls_metric: type, score_attr: str
+    metric_cls: type, score_attr: str
 ) -> None:
     """Mask bucket scoring ignores predictions outside the requested bucket."""
     masks = np.zeros((2, 128, 128), dtype=bool)
@@ -297,7 +286,7 @@ def test_mask_bucket_ignores_out_of_bucket_predictions(
     )
 
     result = (
-        cls_metric(metric_target=MetricTarget.MASKS)
+        metric_cls(metric_target=MetricTarget.MASKS)
         .update(predictions, targets)
         .compute()
     )
@@ -307,7 +296,7 @@ def test_mask_bucket_ignores_out_of_bucket_predictions(
 
 
 @pytest.mark.parametrize(
-    ("cls_metric", "score_attr"),
+    ("metric_cls", "score_attr"),
     [
         pytest.param(Precision, "precision_at_50", id="precision"),
         pytest.param(Recall, "recall_at_50", id="recall"),
@@ -315,7 +304,7 @@ def test_mask_bucket_ignores_out_of_bucket_predictions(
     ],
 )
 def test_obb_bucket_ignores_out_of_bucket_predictions(
-    cls_metric: type, score_attr: str
+    metric_cls: type, score_attr: str
 ) -> None:
     """OBB bucket scoring ignores predictions outside the requested bucket."""
     target_obb = np.array([[[0, 0], [50, 0], [50, 50], [0, 50]]], dtype=np.float32)
@@ -341,7 +330,7 @@ def test_obb_bucket_ignores_out_of_bucket_predictions(
     )
 
     result = (
-        cls_metric(metric_target=MetricTarget.ORIENTED_BOUNDING_BOXES)
+        metric_cls(metric_target=MetricTarget.ORIENTED_BOUNDING_BOXES)
         .update(predictions, targets)
         .compute()
     )
@@ -351,7 +340,7 @@ def test_obb_bucket_ignores_out_of_bucket_predictions(
 
 
 @pytest.mark.parametrize(
-    ("cls_metric", "missing_side"),
+    ("metric_cls", "missing_side"),
     [
         pytest.param(Precision, "predictions", id="precision-predictions"),
         pytest.param(Precision, "targets", id="precision-targets"),
@@ -367,9 +356,7 @@ def test_obb_bucket_ignores_out_of_bucket_predictions(
         pytest.param(MeanAverageRecall, "targets", id="mar-targets"),
     ],
 )
-def test_mask_target_requires_masks(
-    cls_metric: BucketedMetric, missing_side: str
-) -> None:
+def test_mask_target_requires_masks(metric_cls, missing_side) -> None:
     """Mask-target metrics raise when either side omits masks."""
     box = np.array([[0, 0, 10, 10]], dtype=np.float32)
     mask = np.zeros((1, 10, 10), dtype=bool)
@@ -398,7 +385,7 @@ def test_mask_target_requires_masks(
     else:
         targets = Detections(xyxy=box, class_id=np.array([0], dtype=np.int32))
 
-    metric = cls_metric(metric_target=MetricTarget.MASKS)
+    metric = metric_cls(metric_target=MetricTarget.MASKS)
 
     with pytest.raises(ValueError, match="requires detections to include masks"):
         metric.update(predictions, targets).compute()

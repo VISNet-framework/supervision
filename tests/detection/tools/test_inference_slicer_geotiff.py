@@ -10,9 +10,6 @@ import pytest
 from supervision.detection.core import Detections
 from supervision.detection.tools.inference_slicer import InferenceSlicer
 
-TileCallback = Callable[[np.ndarray], Detections]
-RecordingCallbackFactory = Callable[[list[np.ndarray]], TileCallback]
-
 
 class _FakeCRS:
     """Minimal rasterio-style CRS stub exposing only `is_projected`."""
@@ -28,8 +25,8 @@ class _FakeCRS:
 class _FakeRasterDataset:
     """Lightweight rasterio-style dataset supporting windowed reads.
 
-    Mimics the duck-typed interface that ``InferenceSlicer`` relies on without requiring
-    ``rasterio`` to be installed.
+    Mimics the duck-typed interface that ``InferenceSlicer`` relies on without
+    requiring ``rasterio`` to be installed.
     """
 
     def __init__(self, image_hwc: np.ndarray, crs: object | None = None):
@@ -49,7 +46,7 @@ class _ConcurrencyCheckDataset:
     def __init__(self, image_hwc: np.ndarray):
         self._image = image_hwc
         self.height, self.width = image_hwc.shape[:2]
-        self.crs: object | None = None
+        self.crs = None
         self._lock = threading.Lock()
         self._active = 0
         self.peak_concurrent = 0
@@ -67,16 +64,13 @@ class _ConcurrencyCheckDataset:
         return result
 
 
-RasterDatasetFactory = Callable[..., _FakeRasterDataset]
-
-
 def _sortable(detections: Detections) -> np.ndarray:
     """Sort detection boxes so two runs can be compared order-independently."""
     return np.array(sorted(detections.xyxy.tolist()), dtype=float)
 
 
 @pytest.fixture
-def fn_make_raster_dataset() -> RasterDatasetFactory:
+def make_raster_dataset() -> Callable[..., _FakeRasterDataset]:
     """Factory: create a _FakeRasterDataset from a numpy image array."""
 
     def factory(image_hwc: np.ndarray, crs: object | None = None) -> _FakeRasterDataset:
@@ -86,7 +80,7 @@ def fn_make_raster_dataset() -> RasterDatasetFactory:
 
 
 @pytest.fixture
-def fn_fixed_detection_callback() -> TileCallback:
+def fixed_detection_callback() -> Callable[[np.ndarray], Detections]:
     """Return a constant single-box detection for every tile."""
 
     def callback(_: np.ndarray) -> Detections:
@@ -100,10 +94,10 @@ def fn_fixed_detection_callback() -> TileCallback:
 
 
 @pytest.fixture
-def fn_make_recording_callback() -> RecordingCallbackFactory:
+def make_recording_callback() -> Callable[[list[np.ndarray]], Callable]:
     """Factory: given a sink list, return a callback that records each tile."""
 
-    def factory(sink: list[np.ndarray]) -> TileCallback:
+    def factory(sink: list[np.ndarray]) -> Callable[[np.ndarray], Detections]:
         def callback(tile: np.ndarray) -> Detections:
             sink.append(tile.copy())
             return Detections.empty()
@@ -116,16 +110,16 @@ def fn_make_recording_callback() -> RecordingCallbackFactory:
 class TestInferenceSlicerGeoTIFF:
     def test_windowed_raster_matches_in_memory_array(
         self,
-        fn_make_raster_dataset: RasterDatasetFactory,
-        fn_fixed_detection_callback: TileCallback,
+        make_raster_dataset: Callable,
+        fixed_detection_callback: Callable,
     ) -> None:
         """Raster and array paths produce identical merged detections."""
         # Arrange
         rng = np.random.default_rng(42)
         image = rng.integers(0, 255, size=(256, 256, 3), dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image, crs=_FakeCRS(is_projected=True))
+        dataset = make_raster_dataset(image, crs=_FakeCRS(is_projected=True))
         slicer = InferenceSlicer(
-            callback=fn_fixed_detection_callback,
+            callback=fixed_detection_callback,
             slice_wh=128,
             overlap_wh=0,
         )
@@ -146,8 +140,8 @@ class TestInferenceSlicerGeoTIFF:
     )
     def test_raster_tiles_match_array_tiles(
         self,
-        fn_make_raster_dataset: RasterDatasetFactory,
-        fn_make_recording_callback: RecordingCallbackFactory,
+        make_raster_dataset: Callable,
+        make_recording_callback: Callable,
         seed: int,
         image_shape: tuple[int, int, int],
         slice_wh: int,
@@ -157,18 +151,18 @@ class TestInferenceSlicerGeoTIFF:
         # Arrange
         rng = np.random.default_rng(seed)
         image = rng.integers(0, 255, size=image_shape, dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image)
+        dataset = make_raster_dataset(image)
 
         array_tiles: list[np.ndarray] = []
         raster_tiles: list[np.ndarray] = []
 
         slicer_array = InferenceSlicer(
-            callback=fn_make_recording_callback(array_tiles),
+            callback=make_recording_callback(array_tiles),
             slice_wh=slice_wh,
             overlap_wh=overlap_wh,
         )
         slicer_raster = InferenceSlicer(
-            callback=fn_make_recording_callback(raster_tiles),
+            callback=make_recording_callback(raster_tiles),
             slice_wh=slice_wh,
             overlap_wh=overlap_wh,
         )
@@ -183,13 +177,13 @@ class TestInferenceSlicerGeoTIFF:
             assert np.array_equal(array_tile, raster_tile)
 
     def test_windowed_raster_preserves_band_dtype(
-        self, fn_make_raster_dataset: RasterDatasetFactory
+        self, make_raster_dataset: Callable
     ) -> None:
         """Tiles read from a dataset keep the source dtype (e.g. uint16)."""
         # Arrange
         rng = np.random.default_rng(5)
         image = rng.integers(0, 4000, size=(128, 128, 3), dtype=np.uint16)
-        dataset = fn_make_raster_dataset(image)
+        dataset = make_raster_dataset(image)
 
         seen: list[np.ndarray] = []
 
@@ -215,15 +209,15 @@ class TestInferenceSlicerGeoTIFF:
     )
     def test_crs_allows_slicing(
         self,
-        fn_make_raster_dataset: RasterDatasetFactory,
-        fn_fixed_detection_callback: TileCallback,
+        make_raster_dataset: Callable,
+        fixed_detection_callback: Callable,
         crs: object | None,
     ) -> None:
         """None CRS and projected CRS both allow slicing without error."""
         image = np.zeros((128, 128, 3), dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image, crs=crs)
+        dataset = make_raster_dataset(image, crs=crs)
         slicer = InferenceSlicer(
-            callback=fn_fixed_detection_callback,
+            callback=fixed_detection_callback,
             slice_wh=64,
             overlap_wh=0,
         )
@@ -234,14 +228,14 @@ class TestInferenceSlicerGeoTIFF:
 
     def test_geographic_crs_raises(
         self,
-        fn_make_raster_dataset: RasterDatasetFactory,
-        fn_fixed_detection_callback: TileCallback,
+        make_raster_dataset: Callable,
+        fixed_detection_callback: Callable,
     ) -> None:
         """Dataset with a geographic (non-projected) CRS raises ValueError."""
         image = np.zeros((128, 128, 3), dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image, crs=_FakeCRS(is_projected=False))
+        dataset = make_raster_dataset(image, crs=_FakeCRS(is_projected=False))
         slicer = InferenceSlicer(
-            callback=fn_fixed_detection_callback,
+            callback=fixed_detection_callback,
             slice_wh=64,
             overlap_wh=0,
         )
@@ -250,11 +244,11 @@ class TestInferenceSlicerGeoTIFF:
             slicer(dataset)
 
     def test_single_band_raster_produces_hwc1_tiles(
-        self, fn_make_raster_dataset: RasterDatasetFactory
+        self, make_raster_dataset: Callable
     ) -> None:
         """Single-band raster tiles arrive at the callback as (H, W, 1) arrays."""
         image = np.zeros((128, 128, 1), dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image)
+        dataset = make_raster_dataset(image)
 
         seen: list[np.ndarray] = []
 
@@ -270,11 +264,11 @@ class TestInferenceSlicerGeoTIFF:
         assert all(tile.ndim == 3 and tile.shape[2] == 1 for tile in seen)
 
     def test_raster_smaller_than_slice_produces_single_tile(
-        self, fn_make_raster_dataset: RasterDatasetFactory
+        self, make_raster_dataset: Callable
     ) -> None:
         """Raster smaller than slice_wh is processed as exactly one tile."""
         image = np.zeros((48, 64, 3), dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image)
+        dataset = make_raster_dataset(image)
 
         tile_count: list[int] = [0]
 
@@ -289,12 +283,12 @@ class TestInferenceSlicerGeoTIFF:
         assert tile_count[0] == 1
 
     def test_compact_masks_with_windowed_raster(
-        self, fn_make_raster_dataset: RasterDatasetFactory
+        self, make_raster_dataset: Callable
     ) -> None:
         """compact_masks=True correctly moves and compresses masks from raster tiles."""
         rng = np.random.default_rng(17)
         image = rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8)
-        dataset = fn_make_raster_dataset(image)
+        dataset = make_raster_dataset(image)
 
         def masked_callback(tile: np.ndarray) -> Detections:
             h, w = tile.shape[:2]
@@ -319,7 +313,7 @@ class TestInferenceSlicerGeoTIFF:
         assert len(detections) > 0
 
     def test_thread_workers_with_raster_serializes_reads(
-        self, fn_fixed_detection_callback: TileCallback
+        self, fixed_detection_callback: Callable
     ) -> None:
         """Raster reads are serialized even when thread_workers > 1."""
         rng = np.random.default_rng(3)
@@ -327,7 +321,7 @@ class TestInferenceSlicerGeoTIFF:
         dataset = _ConcurrencyCheckDataset(image)
 
         slicer = InferenceSlicer(
-            callback=fn_fixed_detection_callback,
+            callback=fixed_detection_callback,
             slice_wh=64,
             overlap_wh=0,
             thread_workers=4,
@@ -338,10 +332,11 @@ class TestInferenceSlicerGeoTIFF:
         assert dataset.peak_concurrent == 1
 
     def test_real_rasterio_memoryfile_integration(
-        self, fn_fixed_detection_callback: TileCallback
+        self, fixed_detection_callback: Callable
     ) -> None:
         """Real rasterio MemoryFile produces same detections as the array path."""
-        rasterio_io = pytest.importorskip("rasterio.io")
+        pytest.importorskip("rasterio")
+        from rasterio.io import MemoryFile
 
         # Arrange
         rng = np.random.default_rng(123)
@@ -349,7 +344,7 @@ class TestInferenceSlicerGeoTIFF:
         bands = np.transpose(image, (2, 0, 1))  # (C, H, W)
 
         slicer = InferenceSlicer(
-            callback=fn_fixed_detection_callback,
+            callback=fixed_detection_callback,
             slice_wh=64,
             overlap_wh=0,
         )
@@ -364,7 +359,7 @@ class TestInferenceSlicerGeoTIFF:
         }
 
         # Act
-        with rasterio_io.MemoryFile() as memfile:
+        with MemoryFile() as memfile:
             with memfile.open(**profile) as dst:
                 dst.write(bands)
             with memfile.open() as dataset:

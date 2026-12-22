@@ -4,7 +4,7 @@ import numpy as np
 import numpy.typing as npt
 
 from supervision.detection.core import Detections
-from supervision.key_points.core import KeyPoints
+from supervision.keypoint.core import KeyPoints
 
 
 def mock_detections(

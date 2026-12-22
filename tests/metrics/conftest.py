@@ -1,6 +1,3 @@
-from pathlib import Path
-from typing import Any
-
 import numpy as np
 import pytest
 
@@ -8,7 +5,7 @@ from supervision.detection.core import Detections
 
 
 @pytest.fixture
-def detections_50_50() -> Detections:
+def detections_50_50():
     return Detections(
         xyxy=np.array([[10, 10, 50, 50]], dtype=np.float32),
         confidence=np.array([0.9]),
@@ -17,7 +14,7 @@ def detections_50_50() -> Detections:
 
 
 @pytest.fixture
-def targets_50_50() -> Detections:
+def targets_50_50():
     return Detections(
         xyxy=np.array([[10, 10, 50, 50]], dtype=np.float32),
         class_id=np.array([0]),
@@ -25,7 +22,7 @@ def targets_50_50() -> Detections:
 
 
 @pytest.fixture
-def dummy_prediction() -> Detections:
+def dummy_prediction():
     return Detections(
         xyxy=np.array([[10, 10, 20, 20]], dtype=np.float32),
         confidence=np.array([0.8]),
@@ -34,7 +31,7 @@ def dummy_prediction() -> Detections:
 
 
 @pytest.fixture
-def predictions_no_overlap() -> Detections:
+def predictions_no_overlap():
     return Detections(
         xyxy=np.array([[10, 10, 20, 20]], dtype=np.float32),
         confidence=np.array([0.9]),
@@ -43,7 +40,7 @@ def predictions_no_overlap() -> Detections:
 
 
 @pytest.fixture
-def targets_no_overlap() -> Detections:
+def targets_no_overlap():
     return Detections(
         xyxy=np.array([[100, 100, 110, 110]], dtype=np.float32),
         class_id=np.array([0]),
@@ -51,7 +48,7 @@ def targets_no_overlap() -> Detections:
 
 
 @pytest.fixture
-def targets_two_objects_class_0() -> Detections:
+def targets_two_objects_class_0():
     return Detections(
         xyxy=np.array(
             [
@@ -65,7 +62,7 @@ def targets_two_objects_class_0() -> Detections:
 
 
 @pytest.fixture
-def predictions_multiple_classes() -> Detections:
+def predictions_multiple_classes():
     return Detections(
         xyxy=np.array(
             [
@@ -81,7 +78,7 @@ def predictions_multiple_classes() -> Detections:
 
 
 @pytest.fixture
-def targets_multiple_classes() -> Detections:
+def targets_multiple_classes():
     return Detections(
         xyxy=np.array(
             [
@@ -95,7 +92,7 @@ def targets_multiple_classes() -> Detections:
 
 
 @pytest.fixture
-def predictions_iou_064() -> Detections:
+def predictions_iou_064():
     return Detections(
         xyxy=np.array([[15, 15, 55, 55]], dtype=np.float32),
         confidence=np.array([0.9]),
@@ -104,7 +101,7 @@ def predictions_iou_064() -> Detections:
 
 
 @pytest.fixture
-def targets_iou_064() -> Detections:
+def targets_iou_064():
     return Detections(
         xyxy=np.array([[10, 10, 60, 60]], dtype=np.float32),
         class_id=np.array([0]),
@@ -112,7 +109,7 @@ def targets_iou_064() -> Detections:
 
 
 @pytest.fixture
-def predictions_confidence_ranking() -> Detections:
+def predictions_confidence_ranking():
     return Detections(
         xyxy=np.array(
             [
@@ -127,7 +124,7 @@ def predictions_confidence_ranking() -> Detections:
 
 
 @pytest.fixture
-def prediction_class_1() -> Detections:
+def prediction_class_1():
     return Detections(
         xyxy=np.array([[60, 60, 100, 100]], dtype=np.float32),
         confidence=np.array([0.8]),
@@ -136,7 +133,7 @@ def prediction_class_1() -> Detections:
 
 
 @pytest.fixture
-def target_class_1() -> Detections:
+def target_class_1():
     return Detections(
         xyxy=np.array([[60, 60, 100, 100]], dtype=np.float32),
         class_id=np.array([1]),
@@ -144,12 +141,13 @@ def target_class_1() -> Detections:
 
 
 def _yolo_dataset_factory(
-    tmp_path: Path,
+    tmp_path,
     num_images: int = 20,
     classes: list[str] | None = None,
     objects_per_image_range: tuple[int, int] = (1, 3),
-) -> dict[str, Any]:
-    """Factory function to create synthetic YOLO-format datasets with custom parameters.
+):
+    """
+    Factory function to create synthetic YOLO-format datasets with custom parameters.
 
     Args:
         tmp_path: Pytest tmp_path fixture
@@ -176,8 +174,9 @@ def _yolo_dataset_factory(
 
 
 @pytest.fixture
-def yolo_dataset_structure(tmp_path: Path) -> dict[str, Any]:
-    """Synthetic YOLO-format dataset for testing confusion matrix and detection metrics.
+def yolo_dataset_structure(tmp_path):
+    """
+    Synthetic YOLO-format dataset for testing confusion matrix and detection metrics.
 
     Configuration:
     - 20 images
@@ -199,8 +198,9 @@ def yolo_dataset_structure(tmp_path: Path) -> dict[str, Any]:
 
 
 @pytest.fixture
-def yolo_dataset_two_classes(tmp_path: Path) -> dict[str, Any]:
-    """Synthetic YOLO-format dataset for testing mAR and binary classification metrics.
+def yolo_dataset_two_classes(tmp_path):
+    """
+    Synthetic YOLO-format dataset for testing mAR and binary classification metrics.
 
     Configuration:
     - 15 images
@@ -209,7 +209,7 @@ def yolo_dataset_two_classes(tmp_path: Path) -> dict[str, Any]:
     - 2-4 objects per image
 
     Use this for tests that specifically need 2-class scenarios or depend on
-    specific class distributions (e.g., mAR @ K per-class limiting tests).
+    specific class distributions (e.g., mAR @ K per-image limiting tests).
 
     Returns:
         dict with dataset paths and metadata

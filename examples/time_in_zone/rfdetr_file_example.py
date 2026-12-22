@@ -4,8 +4,8 @@ from enum import Enum
 
 import numpy as np
 from rfdetr import RFDETRBase, RFDETRLarge, RFDETRMedium, RFDETRNano, RFDETRSmall
-from trackers import ByteTrackTracker
 from utils.general import find_in_list, load_zones_config
+from utils.timers import FPSBasedTimer
 
 import supervision as sv
 
@@ -98,7 +98,8 @@ def main(
     iou_threshold: float = 0.7,
     classes: list[int] = [],
 ) -> None:
-    """Calculating detections dwell time in zones, using video file.
+    """
+    Calculating detections dwell time in zones, using video file.
 
     Args:
         source_video_path: Path to the source video file
@@ -112,9 +113,7 @@ def main(
     """
     resolution = adjust_resolution(checkpoint=model_size, resolution=resolution)
     model = load_model(checkpoint=model_size, device=device, resolution=resolution)
-    tracker = ByteTrackTracker(
-        minimum_iou_threshold=0.5, track_activation_threshold=confidence_threshold
-    )
+    tracker = sv.ByteTrack(minimum_matching_threshold=0.5)
     video_info = sv.VideoInfo.from_video_path(video_path=source_video_path)
     frames_generator = sv.get_video_frames_generator(source_video_path)
 
@@ -123,19 +122,17 @@ def main(
         sv.PolygonZone(
             polygon=polygon,
             triggering_anchors=(sv.Position.CENTER,),
-            # Ignore boxes flickering across the edge for under 3 frames.
-            minimum_crossing_threshold=3,
         )
         for polygon in polygons
     ]
+    timers = [FPSBasedTimer(video_info.fps) for _ in zones]
 
     window = sv.ImageWindow("Processed Video")
-    for frame_index, frame in enumerate(frames_generator):
+    for frame in frames_generator:
         detections = model.predict(frame, threshold=confidence_threshold)
         detections = detections[find_in_list(detections.class_id, classes)]
         detections = detections.with_nms(threshold=iou_threshold)
-        detections = tracker.update(detections)
-        detections = detections[detections.tracker_id != -1]  # -1 = pending track
+        detections = tracker.update_with_detections(detections)
 
         annotated_frame = frame.copy()
 
@@ -144,14 +141,8 @@ def main(
                 scene=annotated_frame, polygon=zone.polygon, color=COLORS.by_idx(idx)
             )
 
-            zone.trigger(detections, timestamp=frame_index / video_info.fps)
-            time_in_zone = zone.time_in_zone(detections)
-            # Dwell is NaN until confirmed inside or first seen inside,
-            # so only objects confirmed inside, or first seen inside, are
-            # drawn and labelled.
-            is_in_zone = ~np.isnan(time_in_zone)
-            detections_in_zone = detections[is_in_zone]
-            time_in_zone = time_in_zone[is_in_zone]
+            detections_in_zone = detections[zone.trigger(detections)]
+            time_in_zone = timers[idx].tick(detections_in_zone)
             custom_color_lookup = np.full(detections_in_zone.class_id.shape, idx)
 
             annotated_frame = COLOR_ANNOTATOR.annotate(
@@ -160,7 +151,7 @@ def main(
                 custom_color_lookup=custom_color_lookup,
             )
             labels = [
-                f"#{tracker_id} t={time:.1f}s"
+                f"#{tracker_id} {int(time // 60):02d}:{int(time % 60):02d}"
                 for tracker_id, time in zip(detections_in_zone.tracker_id, time_in_zone)
             ]
             annotated_frame = LABEL_ANNOTATOR.annotate(

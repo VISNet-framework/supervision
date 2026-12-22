@@ -1,4 +1,3 @@
-import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,11 +18,7 @@ from supervision.dataset.utils import (
     check_no_basename_collisions,
 )
 from supervision.detection.core import Detections
-from supervision.detection.utils.converters import (
-    mask_to_polygons,
-    polygon_to_mask,
-    polygon_to_xyxy,
-)
+from supervision.detection.utils.converters import polygon_to_mask, polygon_to_xyxy
 from supervision.utils.file import list_files_with_extensions
 
 
@@ -34,16 +29,12 @@ def object_to_pascal_voc(
 ) -> Element:
     """Build a Pascal VOC ``<object>`` XML element for one detection.
 
-    ``<bndbox>`` follows the Pascal VOC devkit's 1-based inclusive pixel indices:
-    only ``xmin`` and ``ymin`` shift by one, while ``xmax`` and ``ymax`` already
-    name the last covered pixel. Coordinates are rounded to the nearest integer
-    pixel. Polygon vertices are points, so every vertex shifts by one. The input
-    arrays are never mutated.
+    Coordinates are converted to 1-indexed Pascal VOC convention before writing.
+    The input arrays are never mutated; new arrays are allocated for the offset.
 
     Args:
-        xyxy: Bounding box ``[x1, y1, x2, y2]`` in zero-indexed pixel coordinates,
-            with ``x2`` and ``y2`` on the far edge of the box, as
-            :class:`~supervision.detection.core.Detections` stores it. Shape ``(4,)``.
+        xyxy: Bounding box in zero-indexed pixel coordinates ``[x1, y1, x2, y2]``.
+            Shape ``(4,)``.
         name: Class label string written to the ``<name>`` child element.
         polygon: Optional segmentation polygon in zero-indexed pixel coordinates.
             Shape ``(N, 2)``.
@@ -56,7 +47,7 @@ def object_to_pascal_voc(
         ```pycon
         >>> import numpy as np
         >>> from supervision.dataset.formats.pascal_voc import object_to_pascal_voc
-        >>> elem = object_to_pascal_voc(np.array([0, 0, 10, 10]), name="cat")
+        >>> elem = object_to_pascal_voc(np.array([0, 0, 9, 9]), name="cat")
         >>> elem.find("bndbox/xmin").text
         '1'
         >>> elem.find("bndbox/xmax").text
@@ -69,30 +60,24 @@ def object_to_pascal_voc(
     object_name = SubElement(root, "name")
     object_name.text = name
 
-    # Order the corners so a reversed box is written as the same rectangle
-    # rather than with xmin past xmax. The VOC minimum offset applies after the
-    # corners are ordered; maxima already denote the far edge of the box.
-    x_min, x_max = min(xyxy[0], xyxy[2]), max(xyxy[0], xyxy[2])
-    y_min, y_max = min(xyxy[1], xyxy[3]), max(xyxy[1], xyxy[3])
+    # Pascal VOC coordinates are 1-indexed (https://github.com/roboflow/supervision/issues/144).
+    # Rebind to a new array instead of `+= 1`: `xyxy` is a view into the source
+    # `Detections.xyxy` (yielded by `Detections.__iter__`), so an in-place add
+    # would corrupt the caller's detections by +1 on every export.
+    xyxy = xyxy + 1
 
     bndbox = SubElement(root, "bndbox")
     xmin = SubElement(bndbox, "xmin")
-    xmin_value = round(x_min + 1)
-    ymin_value = round(y_min + 1)
-    # Keep positive subpixel boxes ordered after integer rounding; otherwise the
-    # loader's reversed-corner normalization would silently move and enlarge them.
-    xmax_value = max(round(x_max), xmin_value)
-    ymax_value = max(round(y_max), ymin_value)
-    xmin.text = str(xmin_value)
+    xmin.text = str(int(xyxy[0]))
     ymin = SubElement(bndbox, "ymin")
-    ymin.text = str(ymin_value)
+    ymin.text = str(int(xyxy[1]))
     xmax = SubElement(bndbox, "xmax")
-    xmax.text = str(xmax_value)
+    xmax.text = str(int(xyxy[2]))
     ymax = SubElement(bndbox, "ymax")
-    ymax.text = str(ymax_value)
+    ymax.text = str(int(xyxy[3]))
 
     if polygon is not None:
-        # Rebind instead of `+= 1`: the caller's polygon must not be shifted.
+        # 1-indexed, rebound to avoid mutating the caller's array (see above).
         polygon = polygon + 1
         object_polygon = SubElement(root, "polygon")
         for index, point in enumerate(polygon, start=1):
@@ -114,19 +99,14 @@ def detections_to_pascal_voc(
     max_image_area_percentage: float = 1.0,
     approximation_percentage: float = 0.75,
 ) -> str:
-    """Converts a :class:`~supervision.detection.core.Detections` object to Pascal VOC
-    XML format.
-
-    A mask is written as one polygon object per connected component, with each hole
-    joined to its outer contour by a zero-width seam.
+    """
+    Converts Detections object to Pascal VOC XML format.
 
     Args:
-        detections: A :class:`~supervision.detection.core.Detections` object
-            containing bounding boxes,
+        detections: A Detections object containing bounding boxes,
             class ids, and other relevant information.
         classes: A list of class names corresponding to the
-            class ids in the :class:`~supervision.detection.core.Detections`
-            object.
+            class ids in the Detections object.
         filename: The name of the image file associated with the detections.
         image_shape: The shape of the image
             file associated with the detections.
@@ -139,17 +119,10 @@ def detections_to_pascal_voc(
     Returns:
         An XML string in Pascal VOC format representing the detections.
 
-    Raises:
-        ValueError: If a detection has a missing or non-integer ``class_id``,
-            or if any ``class_id`` value is out of range for ``classes``.
-
     Note:
         ``detections`` is never mutated by this function; the source ``xyxy``
         array is unchanged after the call. The function is therefore safe to
-        call multiple times on the same
-        :class:`~supervision.detection.core.Detections` object. Empty masks and
-        masks with no valid contour are written as bounding boxes; contours
-        excluded by the area filters remain omitted.
+        call multiple times on the same ``Detections`` object.
     """
     height, width, depth = image_shape
 
@@ -183,7 +156,7 @@ def detections_to_pascal_voc(
     segmented.text = "0"
 
     # Add object elements
-    for index, (xyxy, mask, _, class_id, _, _) in enumerate(detections):
+    for xyxy, mask, _, class_id, _, _ in detections:
         if class_id is None:
             raise ValueError("Detections must include class_id for Pascal VOC export.")
         if not isinstance(class_id, (int, np.integer)):
@@ -191,31 +164,16 @@ def detections_to_pascal_voc(
                 f"Detections class_id must be an integer for Pascal VOC export, "
                 f"got {type(class_id)!r}."
             )
-        # A negative index would silently pick a class from the end of the list.
-        if class_id < 0 or class_id >= len(classes):
-            raise ValueError(
-                f"class_id {int(class_id)} at detection index {index} is out of "
-                f"range for classes list of length {len(classes)}."
-            )
         name = classes[class_id]
-        # An empty mask (e.g. a box-only COCO annotation) has no polygon to
-        # write, so fall back to the bounding box instead of dropping it.
-        if mask is not None and mask.any():
+        if mask is not None:
             polygons = approximate_mask_with_polygons(
                 mask=mask,
                 min_image_area_percentage=min_image_area_percentage,
                 max_image_area_percentage=max_image_area_percentage,
                 approximation_percentage=approximation_percentage,
-                bridge_holes=True,
             )
-            if not polygons and not mask_to_polygons(mask=mask):
-                # Preserve area-filtered omissions; only invalid contours fall back.
-                annotation.append(object_to_pascal_voc(xyxy=xyxy, name=name))
-                continue
             for polygon in polygons:
-                # Contour extrema are outermost mask pixels; the VOC maximum is
-                # the far edge immediately after the last covered pixel.
-                xyxy = polygon_to_xyxy(polygon=polygon) + np.array([0, 0, 1, 1])
+                xyxy = polygon_to_xyxy(polygon=polygon)
                 next_object = object_to_pascal_voc(
                     xyxy=xyxy, name=name, polygon=polygon
                 )
@@ -237,12 +195,11 @@ def load_pascal_voc_annotations(
     force_masks: bool = False,
     show_progress: bool = False,
 ) -> tuple[list[str], list[str], dict[str, Detections]]:
-    """Load Pascal VOC XML annotations in sorted image-path order.
+    """
+    Load Pascal VOC XML annotations in sorted image-path order.
 
     Args:
         images_directory_path: The path to the directory containing the images.
-            Files with a ``.bmp``, ``.jpeg``, ``.jpg``, ``.png``, ``.tif``,
-            ``.tiff`` or ``.webp`` extension are loaded.
         annotations_directory_path: The path to the directory containing the
             PASCAL VOC annotation files.
         force_masks: If True, forces masks to be loaded for all
@@ -254,11 +211,11 @@ def load_pascal_voc_annotations(
             and a dictionary with image paths as keys and corresponding
             Detections instances as values.
     """
+
     image_paths = sorted(
         str(path)
         for path in list_files_with_extensions(
-            directory=images_directory_path,
-            extensions=["bmp", "jpeg", "jpg", "png", "tif", "tiff", "webp"],
+            directory=images_directory_path, extensions=["jpg", "jpeg", "png"]
         )
     )
 
@@ -300,13 +257,8 @@ def detections_from_xml_obj(
     resolution_wh: tuple[int, int],
     force_masks: bool = False,
 ) -> tuple[Detections, list[str]]:
-    """Converts an XML object in Pascal VOC format to a Detections object.
-
-    ``<bndbox>`` is read as 1-based, inclusive Pascal VOC devkit pixel indices:
-    ``xmin`` and ``ymin`` are shifted down by one, while ``xmax`` and ``ymax`` are
-    kept, since they already equal the far edge of the box in zero-indexed
-    coordinates. Polygon vertices are points, so every vertex is shifted by one.
-
+    """
+    Converts an XML object in Pascal VOC format to a Detections object.
     Expected XML format:
     <annotation>
         ...
@@ -346,7 +298,7 @@ def detections_from_xml_obj(
             integer-dtype array, including the zero-``<object>`` (background)
             case where it is empty.
     """
-    xyxy: list[list[float]] = []
+    xyxy: list[list[int]] = []
     class_names: list[str] = []
     masks: list[npt.NDArray[np.bool_]] = []
     with_masks = force_masks or any(
@@ -360,16 +312,11 @@ def detections_from_xml_obj(
         bbox = obj.find("bndbox")
         if bbox is None:
             raise ValueError("Missing bndbox in Pascal VOC annotation.")
-        x1 = _parse_coordinate(_get_required_text(bbox, "xmin"), "xmin")
-        y1 = _parse_coordinate(_get_required_text(bbox, "ymin"), "ymin")
-        x2 = _parse_coordinate(_get_required_text(bbox, "xmax"), "xmax")
-        y2 = _parse_coordinate(_get_required_text(bbox, "ymax"), "ymax")
+        x1 = int(_get_required_text(bbox, "xmin"))
+        y1 = int(_get_required_text(bbox, "ymin"))
+        x2 = int(_get_required_text(bbox, "xmax"))
+        y2 = int(_get_required_text(bbox, "ymax"))
 
-        # Order the corners, as the LabelMe loader does for its rectangles: a
-        # Pascal VOC box names two corners explicitly, so a reversed pair
-        # describes the same rectangle rather than being malformed input.
-        x1, x2 = min(x1, x2), max(x1, x2)
-        y1, y2 = min(y1, y2), max(y1, y2)
         xyxy.append([x1, y1, x2, y2])
 
         object_mask: npt.NDArray[np.bool_] = np.zeros(
@@ -380,10 +327,8 @@ def detections_from_xml_obj(
             # https://github.com/roboflow/supervision/issues/144
             polygon -= 1
 
-            # Round only after the 1-index offset, as the YOLO and LabelMe loaders
-            # round zero-indexed vertices; rounding first would move `.5` values.
             mask_from_polygon = polygon_to_mask(
-                polygon=np.round(polygon).astype(np.int32),
+                polygon=polygon,
                 resolution_wh=resolution_wh,
             )
             object_mask |= mask_from_polygon.astype(bool)
@@ -397,9 +342,8 @@ def detections_from_xml_obj(
     else:
         xyxy_arr = np.empty((0, 4), dtype=np.float32)
 
-    # VOC indices are 1-based and inclusive, so only the minimum coordinates
-    # shift back; maximum coordinates already name the far edge.
-    xyxy_arr[:, :2] -= 1
+    # https://github.com/roboflow/supervision/issues/144
+    xyxy_arr -= 1
 
     for k in sorted(set(class_names)):
         if k not in extended_classes:
@@ -436,35 +380,15 @@ def _with_poly_mask(obj: Element) -> bool:
     return obj.find("polygon") is not None
 
 
-def _parse_coordinate(text: str, tag: str) -> float:
-    """Parse one Pascal VOC coordinate written as an integer or a decimal.
-
-    Exporters that keep sub-pixel boxes write values such as ``48.5`` or ``48.0``, which
-    ``int()`` rejects. Anything that is not a finite number still raises.
-    """
-    try:
-        value = float(text)
-    except ValueError:
-        value = math.nan
-    if not math.isfinite(value):
-        raise ValueError(f"Invalid '{tag}' value {text!r} in Pascal VOC annotation.")
-    return value
-
-
-def parse_polygon_points(polygon: Element) -> npt.NDArray[np.float64]:
-    """Parse ``<polygon>`` vertices, keeping decimal values as written.
-
-    Vertices stay floats so the caller can apply the 1-index offset before rounding them
-    to pixels for rasterisation.
-    """
-    coordinates: list[float] = []
+def parse_polygon_points(polygon: Element) -> npt.NDArray[np.int_]:
+    coordinates: list[int] = []
     for coord in polygon.findall(".//*"):
         if coord.text is None:
             raise ValueError("Missing polygon coordinate value in Pascal VOC.")
-        coordinates.append(_parse_coordinate(coord.text, coord.tag))
+        coordinates.append(int(coord.text))
     return np.array(
         [(coordinates[i], coordinates[i + 1]) for i in range(0, len(coordinates), 2)],
-        dtype=np.float64,
+        dtype=int,
     )
 
 
@@ -484,9 +408,6 @@ def save_pascal_voc_annotations(
     show_progress: bool = False,
 ) -> None:
     """Write Pascal VOC XML annotation files for every image in *dataset*.
-
-    Files are written as UTF-8, whatever the platform's default encoding is.
-    Two-dimensional grayscale images are recorded with depth 1 without conversion.
 
     Args:
         dataset: Dataset whose annotations are saved.
@@ -538,16 +459,14 @@ def save_pascal_voc_annotations(
             annotations_directory_path, f"{annotation_name}.xml"
         )
         image_name = Path(image_path).name
-        image_depth = 1 if image.ndim == 2 else image.shape[2]
         pascal_voc_xml = detections_to_pascal_voc(
             detections=annotations,
             classes=dataset.classes,
             filename=image_name,
-            image_shape=(image.shape[0], image.shape[1], image_depth),
+            image_shape=(image.shape[0], image.shape[1], image.shape[2]),
             min_image_area_percentage=min_image_area_percentage,
             max_image_area_percentage=max_image_area_percentage,
             approximation_percentage=approximation_percentage,
         )
-        # The XML declaration names no encoding, so readers decode it as UTF-8.
-        with open(annotations_path, "w", encoding="utf-8") as f:
+        with open(annotations_path, "w") as f:
             f.write(pascal_voc_xml)

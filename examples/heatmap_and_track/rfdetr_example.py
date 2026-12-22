@@ -1,5 +1,4 @@
 from rfdetr import RFDETRMedium
-from trackers import ByteTrackTracker
 
 import supervision as sv
 from supervision import _cv2 as cv2
@@ -28,7 +27,8 @@ def main(
     track_seconds: int = 5,
     minimum_matching_threshold: float = 0.99,
 ) -> None:
-    """Heatmap and Tracking with RF-DETR and Supervision.
+    """
+    Heatmap and Tracking with RF-DETR and Supervision.
 
     Args:
         source_video_path: Path to the source video file
@@ -65,10 +65,10 @@ def main(
     cap.release()
 
     ### tracker config
-    byte_tracker = ByteTrackTracker(
+    byte_tracker = sv.ByteTrack(
         track_activation_threshold=track_activation_threshold,
         lost_track_buffer=track_seconds * fps,
-        minimum_iou_threshold=1 - minimum_matching_threshold,
+        minimum_matching_threshold=minimum_matching_threshold,
         frame_rate=fps,
     )
 
@@ -86,8 +86,9 @@ def main(
             detections = detections[detections.class_id == PERSON_CLASS_ID]
             detections = detections.with_nms(threshold=iou_threshold)
 
-            detections = byte_tracker.update(detections)  # update tracker
-            detections = detections[detections.tracker_id != -1]  # -1 = pending track
+            detections = byte_tracker.update_with_detections(
+                detections
+            )  # update tracker
 
             ### draw heatmap
             annotated_frame = heat_map_annotator.annotate(
