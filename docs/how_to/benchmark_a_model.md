@@ -47,6 +47,8 @@ pip install roboflow inference "supervision[metrics]"
 
 Here's how you can download a dataset:
 
+<!--phmdoctest-skip-->
+
 ```python
 from roboflow import Roboflow
 
@@ -60,6 +62,8 @@ If your dataset is from Universe, go to `Dataset` > `Download Dataset` > select 
 If labeling your own data, go to the [dashboard](https://app.roboflow.com/) and check this [guide](https://docs.roboflow.com/api-reference/workspace-and-project-ids) to find your workspace and project IDs.
 
 In this guide, we shall use a small [Corgi v2](https://universe.roboflow.com/model-examples/segmented-animals-basic) dataset. It is well-labeled and comes with a test set.
+
+<!--phmdoctest-skip-->
 
 ```python
 from roboflow import Roboflow
@@ -151,6 +155,8 @@ At this stage, you should have:
 
 With these ready, we can now run the model and obtain predictions. We'll use `supervision` to create a dataset iterator, and then run the model on each image.
 
+If you already use a PyTorch DataLoader with Hugging Face DETR, see [Evaluate targets from a PyTorch DataLoader](../metrics/mean_average_precision.md#evaluate-targets-from-a-pytorch-dataloader) for converting ground-truth labels and predictions into paired `Detections` objects.
+
 === "RF-DETR"
 
     ```python
@@ -167,7 +173,8 @@ With these ready, we can now run the model and obtain predictions. We'll use `su
     targets_list = []
 
     for image_path, image, label in test_set:
-        predictions = model.predict(image[:, :, ::-1])
+        # RF-DETR drops predictions below 0.5 by default; mAP needs the full PR curve.
+        predictions = model.predict(image[:, :, ::-1], threshold=0.0)
 
         image_paths.append(image_path)
         predictions_list.append(predictions)
@@ -231,6 +238,7 @@ We need to remap them to match the dataset classes. Here's how to do it:
 
 ```python
 import numpy as np
+import supervision as sv
 
 
 def remap_classes(
@@ -253,7 +261,7 @@ Let's also remove the predictions that are not in the dataset classes.
 
 === "RF-DETR"
 
-    Dataset class names and IDs can be found in the `data.yaml` file, or by printing `dataset.classes`. RF-DETR ships with COCO class configuration, matching the mapping used below. Filter the remapped class IDs rather than model-generated class names so the benchmark remains compatible with RF-DETR versions whose sparse COCO name lookup differs.
+    Loaded class IDs are positions in `dataset.classes`, so map predictions to those positions. They match the `data.yaml` keys only when `names` starts at 0 without gaps; for a dict such as `{1: cat, 2: dog}`, print `dataset.classes` to see the order. RF-DETR ships with COCO class configuration, matching the mapping used below. Filter the remapped class IDs rather than model-generated class names so the benchmark remains compatible with RF-DETR versions whose sparse COCO name lookup differs.
 
     ```python
     import numpy as np
@@ -270,7 +278,8 @@ Let's also remove the predictions that are not in the dataset classes.
     targets_list = []
 
     for image_path, image, label in test_set:
-        predictions = model.predict(image[:, :, ::-1])
+        # RF-DETR drops predictions below 0.5 by default; mAP needs the full PR curve.
+        predictions = model.predict(image[:, :, ::-1], threshold=0.0)
 
         remap_classes(
             detections=predictions,
@@ -288,7 +297,7 @@ Let's also remove the predictions that are not in the dataset classes.
 
 === "Inference"
 
-    Dataset class names and IDs can be found in the `data.yaml` file, or by printing `dataset.classes`.
+    Loaded class IDs are positions in `dataset.classes`, so map predictions to those positions. They match the `data.yaml` keys only when `names` starts at 0 without gaps; for a dict such as `{1: cat, 2: dog}`, print `dataset.classes` to see the order.
 
     ```python
     import supervision as sv
@@ -321,7 +330,7 @@ Let's also remove the predictions that are not in the dataset classes.
 
 === "Ultralytics"
 
-    Dataset class names and IDs can be found in the `data.yaml` file, or by printing `dataset.classes`.
+    Loaded class IDs are positions in `dataset.classes`, so map predictions to those positions. They match the `data.yaml` keys only when `names` starts at 0 without gaps; for a dict such as `{1: cat, 2: dog}`, print `dataset.classes` to see the order.
 
     Each model will have a different class mapping, so make sure to check the model's documentation. In this case, the model was trained on the COCO dataset, with a class configuration found [here](https://github.com/ultralytics/ultralytics/blob/main/ultralytics/cfg/datasets/coco8.yaml).
 
@@ -358,8 +367,11 @@ Let's also remove the predictions that are not in the dataset classes.
 
 The first step in evaluating your model’s performance is to visualize its predictions. This gives an intuitive sense of how well your model is detecting objects and where it might be failing.
 
+<!--phmdoctest-skip-->
+
 ```python
 import supervision as sv
+from PIL import Image
 
 N = 9
 GRID_SIZE = (3, 3)
@@ -374,12 +386,12 @@ annotated_images = []
 for image_path, predictions, targets in zip(
     image_paths[:N], predictions_list[:N], targets_list[:N]
 ):
-    annotated_image = cv2.imread(image_path)
+    annotated_image = sv.pillow_to_cv2(Image.open(image_path).convert("RGB"))
     annotated_image = target_annotator.annotate(
         scene=annotated_image, detections=targets
     )
     annotated_image = prediction_annotator.annotate(
-        scene=annotated_image, detections=prediction
+        scene=annotated_image, detections=predictions
     )
     annotated_images.append(annotated_image)
 
@@ -398,14 +410,36 @@ Here, predictions in purple are targets (ground truth), and predictions in teal 
 
 ## Visual Benchmarking
 
-To inspect where a model succeeds and fails, pass `save_directory_path` to `sv.ConfusionMatrix.benchmark(...)`. For every dataset image it writes a 2x2 result grid — `Ground Truth`, `True Positives`, `False Positives`, and `False Negatives` panels — directly into that directory, reusing the original image filenames. This makes it easy to skim through per-image outcomes alongside the aggregate confusion matrix.
+To inspect where a model succeeds and fails, pass `save_directory_path` to `sv.ConfusionMatrix.benchmark(...)`. For every dataset image it writes a 2×2 grid with `Ground Truth`, `True Positives`, `False Positives`, and `False Negatives` panels directly into that directory.
+
+Grids keep the original filenames. An extensionless name such as `frame` gets `.jpg`. If the dataset also contains `frame.jpg`, the extensionless image uses `frame.1.jpg`, `frame.2.jpg`, and so on until the name is free in the dataset. A grid that already exists in the output directory is overwritten with a `UserWarning`. Give images in different folders distinct filenames to keep every grid, since `a/frame.jpg` and `b/frame.jpg` both write `frame.jpg`.
+
+The callback below uses the RF-DETR model and class mappings from the preceding example.
+
+<!--phmdoctest-skip-->
 
 ```python
+import numpy as np
 import supervision as sv
+
+
+def callback(image: np.ndarray) -> sv.Detections:
+    """Predict instances and remap them to the dataset's classes."""
+    predictions = model.predict(image[:, :, ::-1], threshold=0.0)
+    remap_classes(
+        detections=predictions,
+        class_ids_from_to={18: 0},
+        class_names_from_to={"dog": "Corgi"},
+    )
+    return predictions[np.isin(predictions.class_id, np.arange(len(test_set.classes)))]
+
+
+from supervision.metrics import MetricTarget
 
 confusion_matrix = sv.ConfusionMatrix.benchmark(
     dataset=test_set,
     callback=callback,
+    metric_target=MetricTarget.MASKS,
     save_directory_path="./results",
 )
 ```
@@ -424,6 +458,14 @@ Here, the most popular value is `mAP 50:95`. It represents the average precision
 
 Let's compute the mAP:
 
+Set `metric_target` to the geometry that both your predictions and targets carry, here and for the F1 score below. The examples use `MASKS` because this guide benchmarks a segmentation model.
+
+- Axis-aligned boxes: `MetricTarget.BOXES`, the default, so `MeanAveragePrecision()` and `F1Score()`.
+- Instance masks: `MetricTarget.MASKS`. Non-empty detections without masks raise `ValueError`.
+- Oriented boxes: `MetricTarget.ORIENTED_BOUNDING_BOXES`, with `data["xyxyxyxy"]` on both sides. Load YOLO labels with `is_obb=True`.
+
+<!--phmdoctest-skip-->
+
 ```python
 from supervision.metrics import MeanAveragePrecision, MetricTarget
 
@@ -433,28 +475,26 @@ map_result = map_metric.update(predictions_list, targets_list).compute()
 
 Try printing the result to see it at a glance:
 
+<!--phmdoctest-skip-->
+
 ```python
 print(map_result)
 ```
 
 ```
-MeanAveragePrecisionResult:
-Metric target: MetricTarget.MASKS
-Class agnostic: False
-mAP @ 50:95: 0.2409
-mAP @ 50:    0.3591
-mAP @ 75:    0.2915
-mAP scores: [0.35909 0.3468 0.34556 ...]
-IoU thresh: [0.5 0.55 0.6 ...]
-AP per class:
-  0: [0.35909 0.3468 0.34556 ...]
-...
-Small objects: ...
-Medium objects: ...
-Large objects: ...
+Average Precision (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.241
+Average Precision (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.359
+Average Precision (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.292
+Average Precision (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = ...
+Average Precision (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = ...
+Average Precision (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = ...
 ```
 
+A value of `-1.000` means that no ground-truth object fell in that size bucket.
+
 You can also plot the results:
+
+<!--phmdoctest-skip-->
 
 ```python
 map_result.plot()
@@ -462,13 +502,15 @@ map_result.plot()
 
 ![mAP Plot](https://media.roboflow.com/supervision/image-examples/how-to/benchmark-models/mAP-plot-corgi.png)
 
-The metric also breaks down the results by detected object area. Small, medium and large are simply those with area less than 32², between 32² and 96², and greater than 96² pixels respectively.
+The metric also breaks down the results by object area. It follows the COCO convention with inclusive limits: small is area ≤ 32², medium is 32² ≤ area ≤ 96², and large is area ≥ 96² pixels, so an object exactly on a limit counts in both neighbouring buckets. A target's area is `detections.data["area"]` when present. Otherwise, and always for predictions, it is the box area, mask pixel count or oriented-box area, matching `metric_target`.
 
 ### F1 Score
 
 The [F1 Score](https://supervision.roboflow.com/latest/metrics/f1_score/) is another useful metric, especially when dealing with an imbalance between false positives and false negatives. It’s the harmonic mean of **precision** (how many predictions are correct) and **recall** (how many actual instances were detected).
 
 Here's how you can compute the F1 score:
+
+<!--phmdoctest-skip-->
 
 ```python
 from supervision.metrics import F1Score, MetricTarget
@@ -478,6 +520,8 @@ f1_result = f1_metric.update(predictions_list, targets_list).compute()
 ```
 
 As with mAP, you can also print the result:
+
+<!--phmdoctest-skip-->
 
 ```python
 print(f1_result)
@@ -501,13 +545,15 @@ Large objects: ...
 
 Similarly, you can plot the results:
 
+<!--phmdoctest-skip-->
+
 ```python
 f1_result.plot()
 ```
 
 ![F1 Plot](https://media.roboflow.com/supervision/image-examples/how-to/benchmark-models/f1-score-corgi.png)
 
-As with mAP, the metric also breaks down the results by detected object area. Small, medium and large are simply those with area less than 32², between 32² and 96², and greater than 96² pixels respectively.
+F1 reports the same three sizes with different limits: small is area < 32², medium is 32² ≤ area < 96², and large is area ≥ 96² pixels. For targets and predictions alike, `detections.data["area"]` takes precedence when present. Otherwise the area is the box area, mask pixel count or oriented-box area, matching `metric_target`.
 
 ## Model Leaderboard
 
@@ -539,11 +585,11 @@ It computes mAP over IoU thresholds from 0.50 to 0.95 in steps of 0.05 (mAP@50:9
 
 ### Can I benchmark segmentation models?
 
-Yes, if you want to evaluate their bounding boxes. Convert model outputs to `Detections` and pass them to `MeanAveragePrecision.update(...)`; the current mAP path prepares COCO-style bounding boxes from `detections.xyxy`.
+Yes. Convert model outputs to `Detections` with masks and use `MeanAveragePrecision(metric_target=MetricTarget.MASKS)` to score mask overlap; predictions and targets both need masks. The default, `MetricTarget.BOXES`, scores only the `xyxy` boxes.
 
 ### What is a ConfusionMatrix and how do I use it?
 
-`sv.ConfusionMatrix` visualizes true positives, false positives, and false negatives per class. Create one with `sv.ConfusionMatrix.from_detections(predictions=predictions, targets=targets, classes=classes, conf_threshold=0.5, iou_threshold=0.5)`, then call `confusion_matrix.plot()` to render a heatmap. If you want per-image validation visualizations saved to disk, pass `save_directory_path="./results"` to `sv.ConfusionMatrix.benchmark(...)`; it will write 2x2 result grids directly into that directory using the original image filenames, with `Ground Truth`, `True Positives`, `False Positives`, and `False Negatives` panels.
+`sv.ConfusionMatrix` visualizes true positives, false positives, and false negatives per class. Create one with `sv.ConfusionMatrix.from_detections(predictions=predictions, targets=targets, classes=classes, conf_threshold=0.5, iou_threshold=0.5)`, then call `confusion_matrix.plot()` to render a heatmap. To save a 2×2 grid for each image, pass `save_directory_path="./results"` to `sv.ConfusionMatrix.benchmark(...)`. See [Visual Benchmarking](#visual-benchmarking) for grid panels and filename handling.
 
 ## Author
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import re
 import warnings
 from typing import Any
 
+import numpy as np
 import numpy.typing as npt
 
 from supervision._cv2._color import _cvt_color, _merge, _split
@@ -41,7 +44,11 @@ from supervision._cv2._image import (
     _resize,
 )
 from supervision._cv2._text import _get_text_size, _put_text
-from supervision._cv2._transform import _blur
+from supervision._cv2._transform import (
+    _blur,
+    _get_perspective_transform,
+    _perspective_transform,
+)
 from supervision._cv2._video import (
     _video_writer_fourcc,
     _VideoCapture,
@@ -54,6 +61,7 @@ from supervision._cv2.constants import (
     _CAP_PROP_FRAME_HEIGHT,
     _CAP_PROP_FRAME_WIDTH,
     _CAP_PROP_POS_FRAMES,
+    _CAP_PROP_POS_MSEC,
     _CC_STAT_AREA,
     _CHAIN_APPROX_SIMPLE,
     _COLOR_BGR2GRAY,
@@ -71,6 +79,7 @@ from supervision._cv2.constants import (
     _FONT_HERSHEY_TRIPLEX,
     _FONT_ITALIC,
     _IMREAD_COLOR,
+    _IMREAD_GRAYSCALE,
     _IMREAD_UNCHANGED,
     _INTER_LINEAR,
     _INTER_NEAREST,
@@ -95,6 +104,7 @@ if _IS_CV2_AVAILABLE:
         CAP_PROP_FRAME_HEIGHT,
         CAP_PROP_FRAME_WIDTH,
         CAP_PROP_POS_FRAMES,
+        CAP_PROP_POS_MSEC,
         CC_STAT_AREA,
         COLOR_BGR2GRAY,
         COLOR_BGR2RGB,
@@ -111,6 +121,7 @@ if _IS_CV2_AVAILABLE:
         FONT_HERSHEY_TRIPLEX,
         FONT_ITALIC,
         IMREAD_COLOR,
+        IMREAD_GRAYSCALE,
         IMREAD_UNCHANGED,
         INTER_LINEAR,
         INTER_NEAREST,
@@ -134,17 +145,15 @@ if _IS_CV2_AVAILABLE:
         ellipse,
         fillPoly,
         flip,
-        getTextSize,
+        getPerspectiveTransform,
         imdecode,
         imencode,
-        imread,
-        imwrite,
         intersectConvexConvex,
         line,
         mean,
         merge,
+        perspectiveTransform,
         polylines,
-        putText,
         rectangle,
         resize,
         split,
@@ -152,10 +161,185 @@ if _IS_CV2_AVAILABLE:
     from cv2 import (
         findContours as _find_contours_impl,
     )
+    from cv2 import (
+        getTextSize as _native_get_text_size,
+    )
+    from cv2 import (
+        putText as _native_put_text,
+    )
 
     BACKEND_NAME = "opencv"
+
+    #: Older native Hershey fonts render the degree sign as question marks.
+    _HERSHEY_SUPPORTS_DEGREE_SIGN = (
+        int(getattr(cv2, "__version__", "0").partition(".")[0]) >= 5
+    )
+
+    #: Whether the installed OpenCV can abort the interpreter when it lays out text at
+    #: a negative scale, as OpenCV 5.0 does for some strings in every Hershey font.
+    _NEGATIVE_TEXT_SCALE_ABORTS = (
+        re.match(r"5\.0(\.|$)", getattr(cv2, "__version__", "")) is not None
+    )
+
+    def _reject_aborting_text_scale(font_scale: float) -> None:
+        """Raise before OpenCV 5.0 lays out text at a negative scale.
+
+        The abort happens inside OpenCV, depends on the string and kills the whole
+        process, so no input check can tell which negative scales are safe.
+
+        Args:
+            font_scale: Scale passed to OpenCV text layout.
+
+        Raises:
+            ValueError: If the scale is negative with OpenCV 5.0.
+
+        Example:
+            ```pycon
+            >>> _reject_aborting_text_scale(1.0)
+
+            ```
+        """
+        if _NEGATIVE_TEXT_SCALE_ABORTS and font_scale < 0:
+            raise ValueError(
+                f"A negative text scale ({font_scale}) can abort the process with "
+                f"OpenCV {cv2.__version__}, so it is rejected. Pass a non-negative "
+                "text scale, or use another OpenCV version."
+            )
+
+    def getTextSize(text: str, fontFace: int, fontScale: float, thickness: int) -> Any:
+        """Measure text while rejecting scales that can abort OpenCV.
+
+        Args:
+            text: Text to measure.
+            fontFace: OpenCV font identifier.
+            fontScale: Font scale factor.
+            thickness: Stroke thickness.
+
+        Returns:
+            OpenCV's text size and baseline.
+
+        Raises:
+            ValueError: If the scale is negative with OpenCV 5.0.
+
+        Example:
+            ```pycon
+            >>> size, baseline = getTextSize("Hello", FONT_HERSHEY_SIMPLEX, 1.0, 1)
+            >>> size[0] > 0
+            True
+
+            ```
+        """
+        _reject_aborting_text_scale(fontScale)
+        return _native_get_text_size(text, fontFace, fontScale, thickness)
+
+    def putText(
+        img: Any,
+        text: str,
+        org: Any,
+        fontFace: int,
+        fontScale: float,
+        color: Any,
+        thickness: int = 1,
+        lineType: int = LINE_8,
+        bottomLeftOrigin: bool = False,
+    ) -> Any:
+        """Draw text in place while rejecting scales that can abort OpenCV.
+
+        Args:
+            img: Image to modify.
+            text: Text to draw.
+            org: Text origin in pixels.
+            fontFace: OpenCV font identifier.
+            fontScale: Font scale factor.
+            color: Text color.
+            thickness: Stroke thickness.
+            lineType: OpenCV line type.
+            bottomLeftOrigin: Whether the origin is at the image's bottom left.
+
+        Returns:
+            The image with text drawn in place.
+
+        Raises:
+            ValueError: If the scale is negative with OpenCV 5.0.
+
+        Example:
+            ```pycon
+            >>> image = np.zeros((40, 100, 3), dtype=np.uint8)
+            >>> result = putText(
+            ...     image, "Hello", (0, 20), FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255)
+            ... )
+            >>> bool(image.any())
+            True
+
+            ```
+        """
+        _reject_aborting_text_scale(fontScale)
+        return _native_put_text(
+            img,
+            text,
+            org,
+            fontFace,
+            fontScale,
+            color,
+            thickness,
+            lineType,
+            bottomLeftOrigin,
+        )
+
+    def _is_non_ascii_windows_path(filename: str) -> bool:
+        """Return whether OpenCV would read the path in the ANSI code page."""
+        return os.name == "nt" and not str(filename).isascii()
+
+    def imread(filename: str, flags: int = IMREAD_COLOR) -> Any:
+        """Read an image like `cv2.imread`, also from non-ASCII paths on Windows.
+
+        Returns the array, or `None` when the file cannot be read. The return type is
+        left open, as OpenCV's own stubs do not mark the `None` either.
+        """
+        if not _is_non_ascii_windows_path(filename):
+            return cv2.imread(filename, flags)
+        # OpenCV opens Windows paths with the ANSI code page, so let NumPy map the
+        # file and decode the bytes, which gives the same pixels as `cv2.imread`.
+        # Mapping instead of reading loads only the pages OpenCV touches, so a large
+        # non-image file is rejected after its signature bytes alone.
+        buffer: npt.NDArray[np.uint8]
+        try:
+            buffer = np.memmap(filename, dtype=np.uint8, mode="r")
+        except ValueError:
+            # NumPy raises `ValueError` for an empty file, which cannot be mapped.
+            return None
+        except OSError:
+            # A file system that cannot map the file still lets NumPy read it.
+            try:
+                buffer = np.fromfile(filename, dtype=np.uint8)
+            except OSError:
+                return None
+            if buffer.size == 0:
+                return None
+        return cv2.imdecode(buffer, flags)
+
+    def imwrite(
+        filename: str, img: npt.NDArray[Any], params: Any | None = None
+    ) -> bool:
+        """Write an image like `cv2.imwrite`, also to non-ASCII paths on Windows."""
+        encoder_params = [] if params is None else params
+        if not _is_non_ascii_windows_path(filename):
+            return bool(cv2.imwrite(filename, img, encoder_params))
+        # `cv2.imwrite` would fail here or write a file with a garbled name, so
+        # encode in memory and let NumPy write the bytes to the real path.
+        success, buffer = cv2.imencode(
+            os.path.splitext(filename)[1], img, encoder_params
+        )
+        if not success:
+            return False
+        try:
+            buffer.tofile(filename)
+        except OSError:
+            return False
+        return True
 else:
     BACKEND_NAME = "fallback"
+    _HERSHEY_SUPPORTS_DEGREE_SIGN = True
 
     warnings.warn(
         "OpenCV (`opencv-python`) is not installed; supervision is using its "
@@ -171,6 +355,7 @@ else:
     CAP_PROP_FRAME_HEIGHT = _CAP_PROP_FRAME_HEIGHT
     CAP_PROP_FRAME_WIDTH = _CAP_PROP_FRAME_WIDTH
     CAP_PROP_POS_FRAMES = _CAP_PROP_POS_FRAMES
+    CAP_PROP_POS_MSEC = _CAP_PROP_POS_MSEC
     CC_STAT_AREA = _CC_STAT_AREA
     COLOR_BGR2GRAY = _COLOR_BGR2GRAY
     COLOR_BGR2RGB = _COLOR_BGR2RGB
@@ -187,6 +372,7 @@ else:
     FONT_HERSHEY_TRIPLEX = _FONT_HERSHEY_TRIPLEX
     FONT_ITALIC = _FONT_ITALIC
     IMREAD_COLOR = _IMREAD_COLOR
+    IMREAD_GRAYSCALE = _IMREAD_GRAYSCALE
     IMREAD_UNCHANGED = _IMREAD_UNCHANGED
     INTER_LINEAR = _INTER_LINEAR
     INTER_NEAREST = _INTER_NEAREST
@@ -214,6 +400,7 @@ else:
     fillPoly = _fill_poly  # type: ignore[assignment]
     _find_contours_impl = _find_contours
     flip = _flip  # type: ignore[assignment]
+    getPerspectiveTransform = _get_perspective_transform  # type: ignore[assignment]
     getTextSize = _get_text_size  # type: ignore[assignment]
     imdecode = _imdecode  # type: ignore[assignment]
     imencode = _imencode  # type: ignore[assignment]
@@ -223,11 +410,56 @@ else:
     line = _line  # type: ignore[assignment]
     mean = _mean  # type: ignore[assignment]
     merge = _merge  # type: ignore[assignment]
+    perspectiveTransform = _perspective_transform  # type: ignore[assignment]
     polylines = _polylines  # type: ignore[assignment]
     putText = _put_text  # type: ignore[assignment]
     rectangle = _rectangle  # type: ignore[assignment]
     resize = _resize  # type: ignore[assignment]
     split = _split  # type: ignore[assignment]
+
+
+def box_sum(
+    src: npt.NDArray[np.float32], ksize: tuple[int, int], *, integral: bool
+) -> npt.NDArray[np.float64]:
+    """Sum each channel over a centered window with zero padding.
+
+    Args:
+        src: Image with shape `(height, width, channels)`.
+        ksize: Window width and height in pixels.
+        integral: Whether the input contains only whole numbers.
+
+    Returns:
+        Window sums with the same shape as the input.
+
+    Example:
+        ```pycon
+        >>> pixels = np.array([[[3], [4]]], dtype=np.float32)
+        >>> box_sum(pixels, (3, 2), integral=True).tolist()
+        [[[7.0], [7.0]]]
+
+        ```
+    """
+    if _IS_CV2_AVAILABLE:
+        native_sums = cv2.boxFilter(
+            src=src,
+            ddepth=cv2.CV_64F,
+            ksize=ksize,
+            normalize=False,
+            borderType=BORDER_CONSTANT,
+        )
+        # OpenCV drops singleton channel axes.
+        return np.asarray(native_sums, dtype=np.float64).reshape(src.shape)
+
+    from scipy import ndimage
+
+    sums: npt.NDArray[np.float64] = ndimage.uniform_filter(
+        src, size=(*ksize[::-1], 1), mode="constant", output=np.float64
+    )
+    sums *= ksize[0] * ksize[1]
+    # Undo the filter's normalization error before dividing by the visible count.
+    if integral:
+        np.rint(sums, out=sums)
+    return sums
 
 
 def find_contours(image: npt.NDArray[Any]) -> list[npt.NDArray[Any]]:
@@ -244,6 +476,7 @@ __all__ = [
     "CAP_PROP_FRAME_HEIGHT",
     "CAP_PROP_FRAME_WIDTH",
     "CAP_PROP_POS_FRAMES",
+    "CAP_PROP_POS_MSEC",
     "CC_STAT_AREA",
     "COLOR_BGR2GRAY",
     "COLOR_BGR2RGB",
@@ -260,6 +493,7 @@ __all__ = [
     "FONT_HERSHEY_TRIPLEX",
     "FONT_ITALIC",
     "IMREAD_COLOR",
+    "IMREAD_GRAYSCALE",
     "IMREAD_UNCHANGED",
     "INTER_LINEAR",
     "INTER_NEAREST",
@@ -273,6 +507,7 @@ __all__ = [
     "addWeighted",
     "approxPolyDP",
     "blur",
+    "box_sum",
     "circle",
     "connectedComponents",
     "connectedComponentsWithStats",
@@ -285,6 +520,7 @@ __all__ = [
     "fillPoly",
     "find_contours",
     "flip",
+    "getPerspectiveTransform",
     "getTextSize",
     "imdecode",
     "imencode",
@@ -294,6 +530,7 @@ __all__ = [
     "line",
     "mean",
     "merge",
+    "perspectiveTransform",
     "polylines",
     "putText",
     "rectangle",

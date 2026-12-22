@@ -4,4 +4,6 @@ comments: true
 
 # Detection Smoother
 
-:::supervision.detection.tools.smoother.DetectionsSmoother
+<a id="supervision.detection.tools.smoother.DetectionsSmoother"></a>
+
+:::supervision.detection.smoother.DetectionsSmoother

@@ -9,13 +9,13 @@ from supervision.detection.core import Detections, reorder_detections
 from supervision.detection.tools.transformers import (
     process_transformers_v5_panoptic_segmentation_result,
 )
-from supervision.detection.utils.converters import masks_to_semantic_mask
-from supervision.utils.file import (
+from supervision.detection.shapes.converters import masks_to_semantic_mask
+from supervision.io.file import (
     find_valid_images_and_annotations,
     read_json_file,
     save_json_file,
 )
-from supervision.utils.image import advanced_crop_bbox
+from supervision.image.ops import advanced_crop_bbox
 
 
 def semantic_mask_per_box(

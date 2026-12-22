@@ -1,3 +1,6 @@
+import warnings
+from typing import NoReturn
+
 import numpy as np
 import pytest
 
@@ -6,8 +9,7 @@ from supervision.geometry.utils import get_polygon_center
 
 
 def generate_test_polygon(n: int) -> np.ndarray:
-    """
-     Generate a semicircle with a given number of points.
+    """Generate a semicircle with a given number of points.
 
      Parameters:
          n (int): amount of points in polygon
@@ -29,7 +31,7 @@ def generate_test_polygon(n: int) -> np.ndarray:
     r: int = n // 2
     x_axis = np.linspace(0, 2 * r, n)
     y_axis = (r**2 - (x_axis - r) ** 2) ** 0.5 + 2 * r
-    polygon = np.array([x_axis, y_axis]).T
+    polygon: np.ndarray = np.array([x_axis, y_axis]).T
 
     return polygon
 
@@ -48,8 +50,7 @@ def generate_test_polygon(n: int) -> np.ndarray:
     ],
 )
 def test_get_polygon_center(polygon: np.ndarray, expected_result: Point) -> None:
-    """
-    Verify that get_polygon_center correctly calculates the centroid of a polygon.
+    """Verify that get_polygon_center correctly calculates the centroid of a polygon.
 
     Scenario: Calculating the center point (centroid) of various polygons.
     Expected: The returned `Point` correctly represents the average position of all
@@ -114,8 +115,6 @@ def test_get_polygon_center_with_large_coordinates(
 
 def test_get_polygon_center_no_deprecation_warning() -> None:
     """Regression for #2384: get_polygon_center must not fire DeprecationWarning."""
-    import warnings
-
     polygon = np.array([[0, 0], [0, 2], [2, 2], [2, 0]], dtype=float)
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
@@ -127,7 +126,7 @@ def test_get_polygon_center_does_not_call_np_cross(
 ) -> None:
     """Guard against reintroducing np.cross, deprecated for 2-D input in NumPy 2.0."""
 
-    def _raise(*args, **kwargs):
+    def _raise(*args: object, **kwargs: object) -> NoReturn:
         raise AssertionError("np.cross must not be called on 2-D vectors")
 
     monkeypatch.setattr(np, "cross", _raise)

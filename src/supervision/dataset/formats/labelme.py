@@ -1,20 +1,25 @@
 from __future__ import annotations
 
+import os
 import warnings
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
 
-from supervision.dataset.utils import check_no_basename_collisions
+from supervision.dataset.utils import (
+    _check_class_index,
+    _index_class_names,
+    approximate_mask_with_polygons,
+    check_no_basename_collisions,
+)
 from supervision.detection.core import Detections
-from supervision.detection.utils.converters import (
-    mask_to_polygons,
+from supervision.detection.shapes.converters import (
     polygon_to_mask,
     polygon_to_xyxy,
 )
-from supervision.utils.file import (
+from supervision.io.file import (
     list_files_with_extensions,
     read_json_file,
     save_json_file,
@@ -26,6 +31,10 @@ if TYPE_CHECKING:
 LabelMeDict = dict[str, Any]
 # Written to every exported JSON; never read back on import.
 _LABELME_EXPORT_VERSION = "5.5.0"
+_LABELME_MISSING_CLASS_ID = (
+    "class_id is required for LabelMe export, but the provided "
+    "Detections has class_id=None."
+)
 SUPPORTED_SHAPE_TYPES = ("rectangle", "polygon")
 
 __all__ = [
@@ -64,12 +73,15 @@ def labelme_shapes_to_detections(
     resolution_wh: tuple[int, int],
     with_masks: bool,
 ) -> Detections:
-    """Convert a single image's LabelMe shapes into ``Detections``.
+    """Convert a single image's LabelMe shapes into
+    :class:`~supervision.detection.core.Detections`.
 
     Only ``rectangle`` and ``polygon`` shapes are imported; other shape types
     (``circle``, ``line``, ``point``, ``linestrip``) are skipped with a warning.
     When ``with_masks`` is ``True``, both ``rectangle`` and ``polygon`` shapes
     produce masks: rectangles via a four-corner polygon fill.
+    Shapes sharing a label and non-null ``group_id`` become one detection with
+    an enclosing box and union mask. Missing or null group IDs remain independent.
 
     Args:
         shapes: List of LabelMe shape dicts for one image.
@@ -78,20 +90,21 @@ def labelme_shapes_to_detections(
         with_masks: If ``True``, produce a binary mask for every detection.
 
     Returns:
-        A :class:`Detections` instance with ``xyxy``, ``class_id``, and
-        optionally ``mask`` populated.
+        A :class:`~supervision.detection.core.Detections` instance with
+        ``xyxy``, ``class_id``, and optionally ``mask`` populated.
 
     Raises:
-        ValueError: If a shape is missing its ``label`` or ``points`` field,
-            if a ``polygon`` has fewer than 3 points, or a ``rectangle`` has
-            fewer than 2 points.
+        ValueError: If a shape is missing its ``label`` or ``points`` field.
+        ValueError: If a ``polygon`` has fewer than 3 points.
+        ValueError: If a ``rectangle`` has fewer than 2 points.
 
     Warns:
         UserWarning: When unsupported shape types are encountered and skipped.
     """
     xyxy_list: list[npt.NDArray[np.float32]] = []
     class_ids: list[int] = []
-    polygons: list[npt.NDArray[np.float32]] = []
+    masks: list[npt.NDArray[np.uint8]] = []
+    group_indices: dict[tuple[str, int], int] = {}
     skipped_types: set[str] = set()
 
     for shape in shapes:
@@ -130,10 +143,28 @@ def labelme_shapes_to_detections(
                 )
             xyxy = polygon_to_xyxy(polygon=points).astype(np.float32)
             polygon = points
-        xyxy_list.append(xyxy)
-        class_ids.append(class_to_index[label])
         if with_masks:
-            polygons.append(polygon)
+            mask = polygon_to_mask(
+                polygon=np.round(polygon).astype(np.int32),
+                resolution_wh=resolution_wh,
+            )
+        group_id = shape.get("group_id")
+        index = None
+        if group_id is not None:
+            group_key = (label, group_id)
+            index = group_indices.get(group_key)
+        if index is not None:
+            xyxy_list[index][:2] = np.minimum(xyxy_list[index][:2], xyxy[:2])
+            xyxy_list[index][2:] = np.maximum(xyxy_list[index][2:], xyxy[2:])
+            if with_masks:
+                masks[index] |= mask
+        else:
+            if group_id is not None:
+                group_indices[group_key] = len(xyxy_list)
+            xyxy_list.append(xyxy)
+            class_ids.append(class_to_index[label])
+            if with_masks:
+                masks.append(mask)
 
     if skipped_types:
         warnings.warn(
@@ -151,17 +182,7 @@ def labelme_shapes_to_detections(
     if not with_masks:
         return Detections(xyxy=xyxy, class_id=class_id)
 
-    mask = np.array(
-        [
-            polygon_to_mask(
-                polygon=np.round(polygon).astype(np.int32),
-                resolution_wh=resolution_wh,
-            )
-            for polygon in polygons
-        ],
-        dtype=bool,
-    )
-    return Detections(xyxy=xyxy, class_id=class_id, mask=mask)
+    return Detections(xyxy=xyxy, class_id=class_id, mask=np.array(masks, dtype=bool))
 
 
 def load_labelme_annotations(
@@ -169,7 +190,8 @@ def load_labelme_annotations(
     annotations_directory_path: str,
     force_masks: bool = False,
 ) -> tuple[list[str], list[str], dict[str, Detections]]:
-    """Load LabelMe annotations and convert them to ``Detections``.
+    """Load LabelMe annotations and convert them to
+    :class:`~supervision.detection.core.Detections`.
 
     LabelMe stores one JSON file per image, each containing a list of ``shapes``.
     ``rectangle`` shapes become bounding boxes; ``polygon`` shapes become masks
@@ -196,9 +218,10 @@ def load_labelme_annotations(
 
     Raises:
         ValueError: If an annotation's ``imagePath`` is missing, empty, or
-            resolves to ``..`` or ``.``; if two annotation files reference the
-            same image basename; or if a polygon mask is requested for a file
-            missing ``imageWidth`` / ``imageHeight``.
+            resolves to ``..`` or ``.``.
+        ValueError: If two annotation files reference the same image basename.
+        ValueError: If a polygon mask is requested for a file missing
+            ``imageWidth`` / ``imageHeight``.
 
     Examples:
         ```python
@@ -227,16 +250,13 @@ def load_labelme_annotations(
         for annotation_path in annotation_paths
     ]
 
-    classes = sorted(
-        {
-            shape.get("label")
-            for entry in entries
-            for shape in entry.get("shapes", [])
-            if shape.get("shape_type") in SUPPORTED_SHAPE_TYPES
-        }
-        - {None}
-    )
-    class_to_index = {class_name: index for index, class_name in enumerate(classes)}
+    class_names = {
+        shape.get("label")
+        for entry in entries
+        for shape in entry.get("shapes", [])
+        if shape.get("shape_type") in SUPPORTED_SHAPE_TYPES
+    } - {None}
+    classes, class_to_index = _index_class_names(class_names)
 
     image_paths: list[str] = []
     annotations: dict[str, Detections] = {}
@@ -251,7 +271,10 @@ def load_labelme_annotations(
         # ponytail: basename-only, no symlink resolution — images_directory_path
         # is trusted; annotation-driven traversal is neutralised by .name.
         # See createml._resolve_image_path for the full .resolve()+parents pattern.
-        image_name = Path(raw_image_path).name
+        # LabelMe writes imagePath with the separator of the OS that saved the file,
+        # so files saved on Windows hold backslashes. PureWindowsPath splits on both
+        # separators on every OS, as LabelMe does when it reads its own files.
+        image_name = PureWindowsPath(raw_image_path).name
         if not image_name or image_name in ("..", "."):
             raise ValueError(
                 f"LabelMe annotation has an invalid 'imagePath' {raw_image_path!r}."
@@ -263,19 +286,26 @@ def load_labelme_annotations(
                 "annotation files. All annotation files must reference unique "
                 "image basenames."
             )
-        with_masks = force_masks or any(
-            shape.get("shape_type") == "polygon" for shape in shapes
+        # If forced or a polygon exists, every supported shape gets a mask.
+        with_masks = (
+            # Forced for every file, so the shape scan is skipped.
+            force_masks
+            # At least one polygon in this file.
+            or any(shape.get("shape_type") == "polygon" for shape in shapes)
         )
-        if with_masks and not (entry.get("imageWidth") and entry.get("imageHeight")):
-            raise ValueError(
-                f"LabelMe annotation for {image_name!r} requires "
-                "'imageWidth' and 'imageHeight' to build masks, but they are "
-                "missing or zero."
+        resolution_wh = (0, 0)
+        if with_masks:
+            # Only mask rasterization needs the annotation's image dimensions.
+            if not (entry.get("imageWidth") and entry.get("imageHeight")):
+                raise ValueError(
+                    f"LabelMe annotation for {image_name!r} requires "
+                    "'imageWidth' and 'imageHeight' to build masks, but they are "
+                    "missing or zero."
+                )
+            resolution_wh = (
+                int(entry["imageWidth"]),
+                int(entry["imageHeight"]),
             )
-        resolution_wh = (
-            int(entry.get("imageWidth", 0)),
-            int(entry.get("imageHeight", 0)),
-        )
         annotations[image_path] = labelme_shapes_to_detections(
             shapes=shapes,
             class_to_index=class_to_index,
@@ -287,11 +317,17 @@ def load_labelme_annotations(
     return classes, image_paths, annotations
 
 
-def _build_shape(label: str, points: list[list[float]], shape_type: str) -> LabelMeDict:
+def _build_shape(
+    label: str,
+    points: list[list[float]],
+    shape_type: str,
+    group_id: int | None = None,
+) -> LabelMeDict:
+    """Build a LabelMe shape with optional instance grouping."""
     return {
         "label": label,
         "points": points,
-        "group_id": None,
+        "group_id": group_id,
         "description": "",
         "shape_type": shape_type,
         "flags": {},
@@ -301,12 +337,17 @@ def _build_shape(label: str, points: list[list[float]], shape_type: str) -> Labe
 def detections_to_labelme_shapes(
     detections: Detections, classes: list[str]
 ) -> list[LabelMeDict]:
-    """Convert ``Detections`` into a list of LabelMe shape dicts.
+    """Convert :class:`~supervision.detection.core.Detections` into a list of LabelMe
+    shape dicts.
 
     Masked detections are exported as ``polygon`` shapes (one per connected
-    component); box-only detections — and masked detections whose mask yields no
-    polygon contour (e.g. an empty or sub-pixel mask) — are exported as
-    ``rectangle`` shapes, so no detection is silently dropped.
+    component, with each hole spliced into its outer contour by a zero-width seam
+    rather than exported as a shape of its own); box-only detections — and masked
+    detections whose mask yields no polygon contour (e.g. an empty or sub-pixel
+    mask) — are exported as ``rectangle`` shapes, so no detection is silently
+    dropped.
+    Disconnected components of one mask share a ``group_id`` unique to that
+    detection within the image.
 
     Args:
         detections: The detections to export.
@@ -314,36 +355,34 @@ def detections_to_labelme_shapes(
 
     Returns:
         A list of LabelMe shape dicts ready to embed in a ``.json`` annotation.
+        Empty detections give an empty list.
 
     Raises:
-        ValueError: If ``detections.class_id`` is ``None`` or if any
-            ``class_id`` value is out of range for ``classes``.
+        ValueError: If ``detections`` is non-empty and ``detections.class_id`` is
+            ``None``.
+        ValueError: If any ``class_id`` value is out of range for ``classes``.
     """
+    if len(detections) == 0:
+        return []
     class_ids = detections.class_id
     if class_ids is None:
-        raise ValueError(
-            "class_id is required for LabelMe export, but the provided "
-            "Detections has class_id=None."
-        )
+        raise ValueError(_LABELME_MISSING_CLASS_ID)
     masks = detections.mask
     shapes: list[LabelMeDict] = []
     for index in range(len(detections)):
         class_index = int(class_ids[index])
-        if class_index < 0 or class_index >= len(classes):
-            raise ValueError(
-                f"class_id {class_index} at detection index {index} is out of "
-                f"range for classes list of length {len(classes)}."
-            )
+        _check_class_index(class_index, index, len(classes))
         label = classes[class_index]
         if masks is not None:
             mask_arr = np.asarray(masks[index], dtype=np.bool_)
-            polygons = mask_to_polygons(mask_arr)
+            polygons = approximate_mask_with_polygons(mask=mask_arr, bridge_holes=True)
         else:
             polygons = []
         if polygons:
+            group_id = index if len(polygons) > 1 else None
             for polygon in polygons:
                 points = [[float(x), float(y)] for x, y in polygon]
-                shapes.append(_build_shape(label, points, "polygon"))
+                shapes.append(_build_shape(label, points, "polygon", group_id))
         else:
             x_min, y_min, x_max, y_max = (
                 float(value) for value in detections.xyxy[index]
@@ -356,28 +395,54 @@ def detections_to_labelme_shapes(
 def save_labelme_annotations(
     dataset: DetectionDataset,
     annotations_directory_path: str,
+    *,
+    images_directory_path: str | None = None,
 ) -> None:
-    """Export a ``DetectionDataset`` to per-image LabelMe ``.json`` files.
+    """Export a :class:`~supervision.dataset.core.DetectionDataset` to per-image LabelMe
+    ``.json`` files.
+
+    Image dimensions are read from grayscale or color arrays without changing pixels.
+    Each ``imagePath`` is relative to its JSON directory when the relative path
+    leads to the intended image. It is absolute when the relative path cannot
+    represent the target, such as across Windows drives, or when resolving the
+    annotation directory changes the directory used for relative lookup.
+    Images are referenced, not copied by this function.
 
     Args:
-        dataset: The ``DetectionDataset`` to write.
+        dataset: The :class:`~supervision.dataset.core.DetectionDataset` to write.
         annotations_directory_path: Directory where the LabelMe ``.json`` files
             are written (created if it does not exist).
+        images_directory_path: Directory containing images already copied for this
+            export. If ``None``, reference the dataset's original image paths.
 
     Raises:
         ValueError: If two image paths map to the same output .json stem,
             which would cause one annotation file to overwrite another.
 
     Examples:
-        ```python
-        import supervision as sv
-        from supervision.dataset.formats.labelme import save_labelme_annotations
+        ```pycon
+        >>> import tempfile
+        >>> import supervision as sv
+        >>> from PIL import Image
+        >>> from supervision.dataset.formats.labelme import save_labelme_annotations
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     image_path = str(Path(tmp) / "dog.jpg")
+        ...     Image.new("RGB", (20, 10)).save(image_path)
+        ...     detections = sv.Detections(
+        ...         xyxy=np.array([[1, 1, 5, 5]]), class_id=np.array([0])
+        ...     )
+        ...     dataset = sv.DetectionDataset(
+        ...         classes=["dog"],
+        ...         images=[image_path],
+        ...         annotations={image_path: detections},
+        ...     )
+        ...     save_labelme_annotations(
+        ...         dataset=dataset,
+        ...         annotations_directory_path=f"{tmp}/annotations",
+        ...     )
+        ...     print(sorted(path.name for path in Path(tmp, "annotations").iterdir()))
+        ['dog.json']
 
-        dataset = sv.DetectionDataset(classes=["dog"], images=[], annotations={})
-        save_labelme_annotations(
-            dataset=dataset,
-            annotations_directory_path="<ANNOTATIONS_DIRECTORY_PATH>",
-        )
         ```
     """
     check_no_basename_collisions(
@@ -385,21 +450,43 @@ def save_labelme_annotations(
         key=lambda image_path: f"{Path(image_path).stem}.json",
         output_kind="LabelMe annotation",
     )
-    Path(annotations_directory_path).mkdir(parents=True, exist_ok=True)
+    requested_annotations_directory = Path(annotations_directory_path)
+    requested_annotations_directory.mkdir(parents=True, exist_ok=True)
+    annotations_directory = requested_annotations_directory.resolve()
+    lexical_directory = Path(os.path.abspath(requested_annotations_directory))
+    same_directory = lexical_directory.parts == annotations_directory.parts
+    if lexical_directory.anchor == "//":
+        # POSIX can treat a double slash as a separate root, so verify the alias.
+        single_root = Path("/", *lexical_directory.parts[1:])
+        if single_root == annotations_directory:
+            try:
+                same_directory = lexical_directory.samefile(annotations_directory)
+            except OSError:
+                same_directory = False
     for image_path, image, detections in dataset:
-        image_height, image_width, _ = image.shape
+        image_height, image_width = image.shape[:2]
+        image_target = Path(image_path)
+        if images_directory_path is not None:
+            image_target = Path(images_directory_path) / image_target.name
+        image_target = image_target.parent.resolve() / image_target.name
+        try:
+            image_reference = os.path.relpath(image_target, annotations_directory)
+        except ValueError:
+            image_reference = str(image_target)
+        # Windows relpath can fold distinct directory components into one prefix.
+        relative_target = os.path.normpath(annotations_directory / image_reference)
+        if not same_directory or relative_target != str(image_target):
+            image_reference = str(image_target)
         labelme_dict: LabelMeDict = {
             "version": _LABELME_EXPORT_VERSION,
             "flags": {},
             "shapes": detections_to_labelme_shapes(
                 detections=detections, classes=dataset.classes
             ),
-            "imagePath": Path(image_path).name,
+            "imagePath": image_reference,
             "imageData": None,
             "imageHeight": int(image_height),
             "imageWidth": int(image_width),
         }
-        annotation_path = (
-            Path(annotations_directory_path) / f"{Path(image_path).stem}.json"
-        )
+        annotation_path = annotations_directory / f"{Path(image_path).stem}.json"
         save_json_file(data=labelme_dict, file_path=str(annotation_path))

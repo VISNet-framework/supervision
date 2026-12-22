@@ -88,9 +88,9 @@ def _extract_annotator_tab_groups() -> dict[str, list[str]]:
 def test_all_expected_annotators_have_tab_entries() -> None:
     """Assert every annotator in EXPECTED_ANNOTATOR_TAB_GROUPS has a tab in the docs.
 
-    Tests flat membership only — does not enforce which category each annotator
-    belongs to. Update EXPECTED_ANNOTATOR_TAB_GROUPS when adding or removing
-    annotator tab entries.
+    Tests flat membership only — does not enforce which category each annotator belongs
+    to. Update EXPECTED_ANNOTATOR_TAB_GROUPS when adding or removing annotator tab
+    entries.
     """
     tab_groups = _extract_annotator_tab_groups()
     actual_tabs = {tab for group in tab_groups.values() for tab in group}
@@ -133,12 +133,16 @@ def test_annotator_code_examples_have_no_tuple_assignment() -> None:
             continue
 
         for node in ast.walk(tree):
+            # Catch the typo `annotated_frame = (call(),)`, which assigns a tuple.
             if (
+                # An assignment statement, so `targets` and `value` exist below.
                 isinstance(node, ast.Assign)
+                # Some target is the plain name `annotated_frame`.
                 and any(
                     isinstance(t, ast.Name) and t.id == "annotated_frame"
                     for t in node.targets
                 )
+                # The assigned value is a tuple literal.
                 and isinstance(node.value, ast.Tuple)
             ):
                 pytest.fail(

@@ -5,32 +5,26 @@ status: new
 
 # VLM Utils
 
-<div class="md-typeset">
-  <h2><a href="#supervision.detection.vlm.VLM">VLM</a></h2>
-</div>
-
-:::supervision.detection.vlm.VLM
+<a id="supervision.detection.vlm.VLM"></a>
 
 <div class="md-typeset">
-  <h2><a href="#supervision.detection.vlm.LMM">LMM</a></h2>
+  <h2><a href="#supervision.detection.inference.vlm.VLM">VLM</a></h2>
 </div>
 
-:::supervision.detection.vlm.LMM
+:::supervision.detection.inference.vlm.VLM
+
+<a id="supervision.detection.utils.vlms.edit_distance"></a>
 
 <div class="md-typeset">
-  <h2><a href="#supervision.detection.vlm.validate_vlm_parameters">validate_vlm_parameters</a></h2>
+  <h2><a href="#supervision.detection.inference.vlms.edit_distance">edit_distance</a></h2>
 </div>
 
-:::supervision.detection.vlm.validate_vlm_parameters
+:::supervision.detection.inference.vlms.edit_distance
+
+<a id="supervision.detection.utils.vlms.fuzzy_match_index"></a>
 
 <div class="md-typeset">
-  <h2><a href="#supervision.detection.utils.vlms.edit_distance">edit_distance</a></h2>
+  <h2><a href="#supervision.detection.inference.vlms.fuzzy_match_index">fuzzy_match_index</a></h2>
 </div>
 
-:::supervision.detection.utils.vlms.edit_distance
-
-<div class="md-typeset">
-  <h2><a href="#supervision.detection.utils.vlms.fuzzy_match_index">fuzzy_match_index</a></h2>
-</div>
-
-:::supervision.detection.utils.vlms.fuzzy_match_index
+:::supervision.detection.inference.vlms.fuzzy_match_index

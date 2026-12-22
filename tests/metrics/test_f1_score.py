@@ -1,10 +1,12 @@
 import warnings
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
-from supervision.detection.compact_mask import CompactMask
 from supervision.detection.core import Detections
+from supervision.detection.shapes.compact_mask import CompactMask
 from supervision.metrics.core import AveragingMethod, MetricTarget
 from supervision.metrics.f1_score import F1Score
 from tests.helpers import assert_almost_equal
@@ -12,7 +14,8 @@ from tests.helpers import assert_almost_equal
 
 class TestF1Score:
     @pytest.fixture
-    def predictions_multiple_classes(self):
+    def predictions_multiple_classes(self) -> Detections:
+        """Predictions spanning two classes for per-class averaging tests."""
         return Detections(
             xyxy=np.array(
                 [
@@ -27,7 +30,8 @@ class TestF1Score:
         )
 
     @pytest.fixture
-    def targets_multiple_classes(self):
+    def targets_multiple_classes(self) -> Detections:
+        """Targets spanning two classes for per-class averaging tests."""
         return Detections(
             xyxy=np.array(
                 [
@@ -39,16 +43,16 @@ class TestF1Score:
             class_id=np.array([0, 1]),
         )
 
-    def test_initialization_default(self):
-        """Test that F1Score can be initialized with default parameters"""
+    def test_initialization_default(self) -> None:
+        """Test that F1Score can be initialized with default parameters."""
         metric = F1Score()
         assert metric._metric_target == MetricTarget.BOXES
         assert metric.averaging_method == AveragingMethod.WEIGHTED
         assert metric._predictions_list == []
         assert metric._targets_list == []
 
-    def test_initialization_custom(self):
-        """Test that F1Score can be initialized with custom parameters"""
+    def test_initialization_custom(self) -> None:
+        """Test that F1Score can be initialized with custom parameters."""
         metric = F1Score(
             metric_target=MetricTarget.MASKS,
             averaging_method=AveragingMethod.MACRO,
@@ -91,8 +95,8 @@ class TestF1Score:
 
         assert r_dense.f1_50 == pytest.approx(r_compact.f1_50)
 
-    def test_reset(self, dummy_prediction):
-        """Test that reset() clears all stored data"""
+    def test_reset(self, dummy_prediction: Detections) -> None:
+        """Test that reset() clears all stored data."""
         metric = F1Score()
 
         # Add some dummy data
@@ -107,8 +111,10 @@ class TestF1Score:
         assert metric._predictions_list == []
         assert metric._targets_list == []
 
-    def test_perfect_match(self, detections_50_50, targets_50_50):
-        """Test F1 score with perfect matching predictions and targets"""
+    def test_perfect_match(
+        self, detections_50_50: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test F1 score with perfect matching predictions and targets."""
         metric = F1Score()
         result = metric.update(detections_50_50, targets_50_50).compute()
 
@@ -122,45 +128,57 @@ class TestF1Score:
         assert len(result.matched_classes) == 1
         assert result.matched_classes[0] == 0
 
-    def test_no_overlap(self, predictions_no_overlap, targets_no_overlap):
-        """Test F1 score with predictions that don't overlap with targets"""
+    @pytest.fixture
+    def empty_detections(self) -> Detections:
+        """Detections holding no boxes, for one-sided empty inputs."""
+        return Detections.empty()
+
+    @pytest.mark.parametrize(
+        ("predictions_fixture", "targets_fixture", "expected_50", "expected_75"),
+        [
+            # TP=0, FP=1, FN=1 -> P=0, R=0, F1 = 0 / 0 = 0.0
+            pytest.param(
+                "predictions_no_overlap",
+                "targets_no_overlap",
+                0.0,
+                0.0,
+                id="no-overlap",
+            ),
+            # TP=0, FP=0, FN=1 -> P = 0 / 0 = 0 (by convention), R=0, F1=0
+            pytest.param(
+                "empty_detections", "targets_50_50", 0.0, 0.0, id="empty-predictions"
+            ),
+            # TP=0, FP=1, FN=0 -> P=0, R = 0 / 0 = 0 (by convention), F1=0
+            pytest.param(
+                "detections_50_50", "empty_detections", 0.0, 0.0, id="empty-targets"
+            ),
+            # IoU = 0.64: P=R=F1=1.0 at 0.5; TP=0, FP=1, FN=1 -> F1=0.0 at 0.75
+            pytest.param(
+                "predictions_iou_064",
+                "targets_iou_064",
+                1.0,
+                0.0,
+                id="iou-between-thresholds",
+            ),
+        ],
+    )
+    def test_scores_at_iou_50_and_75(
+        self,
+        request: pytest.FixtureRequest,
+        predictions_fixture: str,
+        targets_fixture: str,
+        expected_50: float,
+        expected_75: float,
+    ) -> None:
+        """F1 at IoU 0.5 and 0.75 follows matches between both inputs."""
+        predictions = request.getfixturevalue(predictions_fixture)
+        targets = request.getfixturevalue(targets_fixture)
         metric = F1Score()
-        result = metric.update(predictions_no_overlap, targets_no_overlap).compute()
 
-        # No overlap means TP=0, FP=1, FN=1
-        # Precision = 0 / 1 = 0.0
-        # Recall = 0 / 1 = 0.0
-        # F1 = 2 * (0 * 0) / (0 + 0) = 0 / 0 = 0.0
-        assert result.f1_50 == 0.0
-        assert result.f1_75 == 0.0
+        result = metric.update(predictions, targets).compute()
 
-    def test_empty_predictions(self, targets_50_50):
-        """Test F1 score with empty predictions but existing targets"""
-        predictions = Detections.empty()
-
-        metric = F1Score()
-        result = metric.update(predictions, targets_50_50).compute()
-
-        # No predictions: TP=0, FP=0, FN=1
-        # Precision = 0 / 0 = 0 (by convention)
-        # Recall = 0 / 1 = 0.0
-        # F1 = 0.0
-        assert result.f1_50 == 0.0
-        assert result.f1_75 == 0.0
-
-    def test_empty_targets(self, detections_50_50):
-        """Test F1 score with predictions but no targets"""
-        targets = Detections.empty()
-
-        metric = F1Score()
-        result = metric.update(detections_50_50, targets).compute()
-
-        # No targets: TP=0, FP=1, FN=0
-        # Precision = 0 / 1 = 0.0
-        # Recall = 0 / 0 = 0 (by convention)
-        # F1 = 0.0
-        assert result.f1_50 == 0.0
-        assert result.f1_75 == 0.0
+        assert result.f1_50 == expected_50
+        assert result.f1_75 == expected_75
 
     def test_medium_bucket_scores_target_matched_small_prediction(self) -> None:
         """Medium-object F1 keeps valid matches even if the prediction is small."""
@@ -179,7 +197,7 @@ class TestF1Score:
         assert result.medium_objects is not None
         assert result.medium_objects.f1_50 == 1.0
 
-    def test_false_positives_on_background_image_counted(self):
+    def test_false_positives_on_background_image_counted(self) -> None:
         """Predictions on an image with no targets must count as false positives."""
         predictions_with_gt = Detections(
             xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
@@ -222,9 +240,11 @@ class TestF1Score:
             ),
         ],
     )
-    def test_false_positives_of_absent_class_counted(self, method, expected):
-        """Predictions of absent class count as FPs under MICRO/MACRO; WEIGHTED
-        excludes them by design (GT support=0 → weight=0, consistent with sklearn)."""
+    def test_false_positives_of_absent_class_counted(
+        self, method: AveragingMethod, expected: float
+    ) -> None:
+        """Predictions of absent class count as FPs under MICRO/MACRO; WEIGHTED excludes
+        them by design (GT support=0 → weight=0, consistent with sklearn)."""
         predictions = Detections(
             xyxy=np.array(
                 [[0, 0, 10, 10], [100, 0, 110, 10], [120, 0, 130, 10]], np.float32
@@ -245,7 +265,7 @@ class TestF1Score:
         # WEIGHTED: class_1 weight=0 -> only class 0 contributes -> 1.0
         assert result.f1_50 == pytest.approx(expected)
 
-    def test_false_positives_on_background_image_weighted_returns_zero(self):
+    def test_false_positives_on_background_image_weighted_returns_zero(self) -> None:
         """WEIGHTED F1 is 0.0 when all images are background (no GT anywhere)."""
         background_predictions = Detections(
             xyxy=np.array([[20, 0, 25, 5], [40, 0, 45, 5]], np.float32),
@@ -260,9 +280,9 @@ class TestF1Score:
         assert result.f1_50 == 0.0
 
     def test_single_class_mixed_results(
-        self, predictions_confidence_ranking, targets_50_50
-    ):
-        """Test F1 score calculation with mixed precision and recall"""
+        self, predictions_confidence_ranking: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test F1 score calculation with mixed precision and recall."""
         metric = F1Score()
         result = metric.update(predictions_confidence_ranking, targets_50_50).compute()
 
@@ -275,9 +295,9 @@ class TestF1Score:
         assert_almost_equal(result.f1_75, expected_f1)
 
     def test_precision_recall_imbalance(
-        self, detections_50_50, targets_two_objects_class_0
-    ):
-        """Test F1 score with different precision and recall scenarios"""
+        self, detections_50_50: Detections, targets_two_objects_class_0: Detections
+    ) -> None:
+        """Test F1 score with different precision and recall scenarios."""
         metric = F1Score()
         result = metric.update(detections_50_50, targets_two_objects_class_0).compute()
 
@@ -290,9 +310,11 @@ class TestF1Score:
         assert_almost_equal(result.f1_75, expected_f1)
 
     def test_multiple_classes(
-        self, predictions_multiple_classes, targets_multiple_classes
-    ):
-        """Test F1 score calculation for multiple classes"""
+        self,
+        predictions_multiple_classes: Detections,
+        targets_multiple_classes: Detections,
+    ) -> None:
+        """Test F1 score calculation for multiple classes."""
         metric = F1Score()
         result = metric.update(
             predictions_multiple_classes, targets_multiple_classes
@@ -307,19 +329,10 @@ class TestF1Score:
         assert 0 in result.matched_classes
         assert 1 in result.matched_classes
 
-    def test_different_iou_thresholds(self, predictions_iou_064, targets_iou_064):
-        """Test F1 score at different IoU thresholds"""
-        metric = F1Score()
-        result = metric.update(predictions_iou_064, targets_iou_064).compute()
-
-        # IoU = 0.64 > 0.5 but < 0.75
-        # At IoU 0.5: TP=1, FP=0, FN=0 -> P=1.0, R=1.0, F1=1.0
-        # At IoU 0.75: TP=0, FP=1, FN=1 -> P=0.0, R=0.0, F1=0.0
-        assert result.f1_50 == 1.0
-        assert result.f1_75 == 0.0
-
-    def test_confidence_ranking(self, predictions_confidence_ranking, targets_50_50):
-        """Test that F1 score respects confidence ranking"""
+    def test_confidence_ranking(
+        self, predictions_confidence_ranking: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test that F1 score respects confidence ranking."""
         metric = F1Score()
         result = metric.update(predictions_confidence_ranking, targets_50_50).compute()
 
@@ -331,9 +344,13 @@ class TestF1Score:
         assert_almost_equal(result.f1_50, expected_f1)
 
     def test_list_inputs(
-        self, detections_50_50, targets_50_50, prediction_class_1, target_class_1
-    ):
-        """Test F1 score with list inputs"""
+        self,
+        detections_50_50: Detections,
+        targets_50_50: Detections,
+        prediction_class_1: Detections,
+        target_class_1: Detections,
+    ) -> None:
+        """Test F1 score with list inputs."""
         metric = F1Score()
         result = metric.update(
             [detections_50_50, prediction_class_1], [targets_50_50, target_class_1]
@@ -343,8 +360,10 @@ class TestF1Score:
         assert result.f1_50 == 1.0
         assert result.f1_75 == 1.0
 
-    def test_mismatched_list_lengths(self, detections_50_50, targets_50_50):
-        """Test that mismatched prediction/target list lengths raise error"""
+    def test_mismatched_list_lengths(
+        self, detections_50_50: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test that mismatched prediction/target list lengths raise error."""
         metric = F1Score()
 
         # Should raise ValueError for mismatched lengths
@@ -356,7 +375,7 @@ class TestF1Score:
         ["predictions_class_id", "targets_class_id", "predictions_confidence"],
     )
     def test_compute_value_error_for_missing_required_fields(
-        self, missing_attribute
+        self, missing_attribute: str
     ) -> None:
         """Test compute raises ValueError when required fields are missing."""
         metric = F1Score()
@@ -394,8 +413,13 @@ class TestF1Score:
         "averaging_method",
         [AveragingMethod.MACRO, AveragingMethod.MICRO, AveragingMethod.WEIGHTED],
     )
-    def test_averaging_methods(self, averaging_method, detections_50_50, targets_50_50):
-        """Test different averaging methods"""
+    def test_averaging_methods(
+        self,
+        averaging_method: AveragingMethod,
+        detections_50_50: Detections,
+        targets_50_50: Detections,
+    ) -> None:
+        """Test different averaging methods."""
         metric = F1Score(averaging_method=averaging_method)
         result = metric.update(detections_50_50, targets_50_50).compute()
 
@@ -403,46 +427,34 @@ class TestF1Score:
         assert result.f1_50 == 1.0
         assert result.averaging_method == averaging_method
 
-    def test_macro_averaging(
-        self, predictions_multiple_classes, targets_multiple_classes
-    ):
-        """Test MACRO averaging with specific example"""
-        metric = F1Score(averaging_method=AveragingMethod.MACRO)
+    @pytest.mark.parametrize(
+        ("averaging_method", "expected_f1"),
+        [
+            # Macro average: (1.0 + 2/3) / 2 = 5/6
+            pytest.param(AveragingMethod.MACRO, (1.0 + 2.0 / 3.0) / 2.0, id="macro"),
+            # Micro F1: 4/5 = 0.8
+            pytest.param(AveragingMethod.MICRO, 0.8, id="micro"),
+            # Weighted average: 5/6
+            pytest.param(AveragingMethod.WEIGHTED, 5.0 / 6.0, id="weighted"),
+        ],
+    )
+    def test_averaging_method_aggregates_per_class_scores(
+        self,
+        averaging_method: AveragingMethod,
+        expected_f1: float,
+        predictions_multiple_classes: Detections,
+        targets_multiple_classes: Detections,
+    ) -> None:
+        """Each averaging method aggregates two-class F1 scores in its own way."""
+        metric = F1Score(averaging_method=averaging_method)
+
         result = metric.update(
             predictions_multiple_classes, targets_multiple_classes
         ).compute()
 
-        # Macro average: (1.0 + 2/3) / 2 = 5/6
-        expected_f1 = (1.0 + 2.0 / 3.0) / 2.0
         assert_almost_equal(result.f1_50, expected_f1)
 
-    def test_micro_averaging(
-        self, predictions_multiple_classes, targets_multiple_classes
-    ):
-        """Test MICRO averaging with specific example"""
-        metric = F1Score(averaging_method=AveragingMethod.MICRO)
-        result = metric.update(
-            predictions_multiple_classes, targets_multiple_classes
-        ).compute()
-
-        # Micro F1: 4/5 = 0.8
-        expected_f1 = 0.8
-        assert_almost_equal(result.f1_50, expected_f1)
-
-    def test_weighted_averaging(
-        self, predictions_multiple_classes, targets_multiple_classes
-    ):
-        """Test WEIGHTED averaging with specific example"""
-        metric = F1Score(averaging_method=AveragingMethod.WEIGHTED)
-        result = metric.update(
-            predictions_multiple_classes, targets_multiple_classes
-        ).compute()
-
-        # Weighted average: 5/6
-        expected_f1 = 5.0 / 6.0
-        assert_almost_equal(result.f1_50, expected_f1)
-
-    def test_greedy_matching_two_valid_pairs(self):
+    def test_greedy_matching_two_valid_pairs(self) -> None:
         """Greedy matching finds both TPs; np.unique style missed the second pair.
 
         IoU matrix: [[1.0, 0.667], [0.333, 0.538]]. At iou>=0.5 the optimal
@@ -463,12 +475,12 @@ class TestF1Score:
         assert result.f1_50 == 1.0
 
     def test_compute_no_runtime_warning_for_zero_denominator_bucket(self) -> None:
-        """compute() must not emit RuntimeWarning when a size bucket has a
-        zero true-positive/false-positive/false-negative denominator.
+        """Compute() must not emit RuntimeWarning when a size bucket has a zero true-
+        positive/false-positive/false-negative denominator.
 
-        Regression test for #2434: a single medium-sized match leaves the
-        small-object bucket with an all-zero confusion-matrix row, which used
-        to trigger a spurious `invalid value encountered in divide` warning.
+        Regression test for #2434: a single medium-sized match leaves the small-object
+        bucket with an all-zero confusion-matrix row, which used to trigger a spurious
+        `invalid value encountered in divide` warning.
         """
         predictions = Detections(
             xyxy=np.array([[0, 0, 31, 31]], dtype=np.float32),
@@ -489,8 +501,8 @@ class TestF1Score:
 
 
 class TestComputeF1:
-    """Direct coverage of `F1Score._compute_f1`, the broadcastable helper that
-    turns a confusion matrix into per-element F1 scores."""
+    """Direct coverage of `F1Score._compute_f1`, the broadcastable helper that turns a
+    confusion matrix into per-element F1 scores."""
 
     @pytest.mark.parametrize(
         ("confusion_matrix", "expected_f1"),
@@ -518,12 +530,13 @@ class TestComputeF1:
         ],
     )
     def test_compute_f1_matches_expected_score_without_warning(
-        self, confusion_matrix, expected_f1
+        self,
+        confusion_matrix: npt.NDArray[np.float64],
+        expected_f1: npt.NDArray[np.float64],
     ) -> None:
-        """_compute_f1 returns the expected score and never emits
-        RuntimeWarning, including for confusion matrix rows whose
-        true-positive/false-positive/false-negative denominator is zero.
-        """
+        """_compute_f1 returns the expected score and never emits RuntimeWarning,
+        including for confusion matrix rows whose true-positive/false-positive/false-
+        negative denominator is zero."""
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
             f1_score = F1Score._compute_f1(confusion_matrix)
@@ -531,10 +544,79 @@ class TestComputeF1:
         assert f1_score == pytest.approx(expected_f1)
 
     def test_compute_f1_raises_value_error_for_wrong_last_dimension(self) -> None:
-        """_compute_f1 raises ValueError when the input's last axis isn't
-        length 3 (true positives, false positives, false negatives).
-        """
+        """_compute_f1 raises ValueError when the input's last axis isn't length 3 (true
+        positives, false positives, false negatives)."""
         confusion_matrix = np.zeros((2, 2))
 
         with pytest.raises(ValueError, match="Confusion matrix must have shape"):
             F1Score._compute_f1(confusion_matrix)
+
+    def test_caches_per_image_iou_across_size_buckets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F1Score computes per-image IoU once across ANY/SMALL/MEDIUM/LARGE."""
+        import supervision.metrics._confusion_matrix as cmm_mod
+        from supervision.detection.overlap.iou import box_iou_batch as original_box_iou
+        from supervision.metrics.f1_score import F1Score as LiveF1Score
+
+        calls = 0
+
+        def counting_box_iou(*args: Any, **kwargs: Any) -> np.ndarray:
+            """Count box_iou_batch invocations while delegating to original."""
+            nonlocal calls
+            calls += 1
+            return original_box_iou(*args, **kwargs)
+
+        monkeypatch.setattr(cmm_mod, "box_iou_batch", counting_box_iou)
+        boxes = np.array(
+            [
+                [0, 0, 10, 10],  # small
+                [100, 100, 160, 160],  # medium
+                [200, 200, 320, 320],  # large
+            ],
+            dtype=np.float32,
+        )
+        preds = Detections(
+            xyxy=boxes,
+            confidence=np.array([0.9, 0.8, 0.7], dtype=np.float32),
+            class_id=np.array([0, 0, 1], dtype=np.int32),
+        )
+        targets = Detections(
+            xyxy=boxes.copy(),
+            class_id=np.array([0, 0, 1], dtype=np.int32),
+        )
+
+        result = LiveF1Score().update([preds], [targets]).compute()
+
+        assert calls == 1
+        assert result.f1_50 == pytest.approx(1.0)
+        assert result.small_objects is not None
+        assert result.medium_objects is not None
+        assert result.large_objects is not None
+        assert result.small_objects.f1_50 == pytest.approx(1.0)
+        assert result.medium_objects.f1_50 == pytest.approx(1.0)
+        assert result.large_objects.f1_50 == pytest.approx(1.0)
+
+    def test_mask_target_raises_on_maskless_empty_side_cases(self) -> None:
+        """MetricTarget.MASKS rejects maskless predictions or targets on empty sides."""
+        maskless_preds = Detections(
+            xyxy=np.array([[0, 0, 20, 20]], dtype=np.float32),
+            confidence=np.array([0.9], dtype=np.float32),
+            class_id=np.array([0], dtype=np.int32),
+            data={"area": np.array([400.0], dtype=np.float32)},
+        )
+        maskless_targets = Detections(
+            xyxy=np.array([[0, 0, 20, 20]], dtype=np.float32),
+            class_id=np.array([0], dtype=np.int32),
+            data={"area": np.array([400.0], dtype=np.float32)},
+        )
+
+        with pytest.raises(ValueError, match="masks"):
+            F1Score(metric_target=MetricTarget.MASKS).update(
+                maskless_preds, Detections.empty()
+            ).compute()
+
+        with pytest.raises(ValueError, match="masks"):
+            F1Score(metric_target=MetricTarget.MASKS).update(
+                Detections.empty(), maskless_targets
+            ).compute()

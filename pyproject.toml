@@ -4,21 +4,35 @@ requires = [ "setuptools>=61" ]
 
 [project]
 name = "supervision"
-version = "0.30.1"
-description = "A set of easy-to-use utils that will come in handy in any Computer Vision project"
+version = "0.34.1"
+description = "Model-agnostic computer vision toolkit: load detections, annotate, filter, count, evaluate, manage data"
 readme = "README.md"
 keywords = [
   "AI",
+  "annotation",
+  "bounding-box",
+  "computer-vision",
+  "dataset",
   "deep-learning",
-  "DL",
+  "detection",
+  "image-processing",
+  "instance-segmentation",
+  "keypoints",
   "machine-learning",
-  "ML",
+  "metrics",
+  "object-detection",
+  "pose-estimation",
   "Roboflow",
+  "segmentation",
+  "video",
   "vision",
+  "vision-language-models",
+  "visualization",
 ]
 license = "MIT"
 maintainers = [
   { name = "Piotr Skalski", email = "piotr@roboflow.com" },
+  { name = "Jiri Borovec", email = "jiri@roboflow.com" },
 ]
 authors = [
   { name = "Roboflow et al.", email = "develop@roboflow.com" },
@@ -38,6 +52,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Multimedia :: Graphics",
   "Topic :: Multimedia :: Video",
   "Topic :: Scientific/Engineering",
@@ -47,14 +62,15 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "av>=14.2",
+  "av>=15.1",
   "defusedxml>=0.7.1",
   "matplotlib>=3.6",
   "natsort>=8.4",
   "numpy>=1.21.2",
+  "pillow>=10.4",
+  "pydeprecate>=0.14,<0.17",
   "opencv-python<=4.14.0.94",
   "pillow>=9.4",
-  "pydeprecate>=0.9,<0.12",
   "pyyaml>=5.3",
   "requests>=2.26",
   "scipy>=1.10",
@@ -66,18 +82,27 @@ optional-dependencies.geotiff = [
 optional-dependencies.metrics = [
   "pandas>=2",
 ]
+optional-dependencies.rtl = [
+  "khatt>=0.4", # 0.4 added fallback fonts, used for glyphs a custom label font lacks
+]
 urls.Documentation = "https://supervision.roboflow.com/latest/"
 urls.Homepage = "https://github.com/roboflow/supervision"
 urls.Repository = "https://github.com/roboflow/supervision"
 
 [dependency-groups]
 dev = [
+  { include-group = "test" },
   "docutils!=0.21",
+  "faster-coco-eval>=1.8",
   "ipywidgets>=8.1.1",
   "jupytext>=1.16.1",
+  "khatt>=0.4",
   "nbconvert>=7.14.2",
   "notebook>=6.5.3,<8",
+  "packaging",
+  "phmdoctest>=1.4",
   "pre-commit>=3.8",
+  "pycocotools>=2.0.11",
   "pytest>=7.2.2,<10",
   "pytest-cov>=4,<8",
   "ruff==0.15.22",
@@ -85,20 +110,35 @@ dev = [
   "tox>=4.11.4",
   "types-tqdm",
 ]
+test = [
+  "faster-coco-eval>=1.8",
+  "pytest>=7.2.2,<10",
+  "pytest-cov>=4,<8",
+  "scikit-learn>=1.7",
+]
 docs = [
   "mike>=2",
   "mkdocs-git-committers-plugin-2>=2.4.1; python_version>='3.10' and python_version<'4'",
   "mkdocs-git-revision-date-localized-plugin>=1.2.4",
   "mkdocs-jupyter>=0.24.3",
   "mkdocs-material[imaging]>=9.7",
+  "mkdocs-redirects>=1.2.2,<1.2.4",
   "mkdocstrings>=1,<1.1",
   "mkdocstrings-python>=2,<3",
 ]
 build = [
-  "build>=1,<1.6",
+  "build>=1,<1.7",
   "twine>=5.1.1,<8",
   "wheel>=0.40,<0.49",
 ]
+mediapipe-reference = [
+  "mediapipe>=0.10.35,<0.11; python_version<'3.13'",
+]
+# The OpenCV range the `supervision._cv2` fallbacks are compared against in CI. Widen the
+# cap in a PR that also adapts the fallbacks to the new release.
+opencv-python = [ "opencv-python>=5.1,<5.2" ]
+opencv-python-headless = [ "opencv-python-headless>=5.1,<5.2" ]
+torch = [ "torch>=2" ]
 
 [tool.setuptools]
 packages.find.where = [ "src" ]
@@ -106,6 +146,15 @@ packages.find.include = [ "supervision*" ]
 include-package-data = false
 package-data.supervision = [ "py.typed" ]
 # exclude = [ "docs*", "tests*", "examples*" ]
+
+[tool.uv]
+# Both wheels provide the `cv2` module, so a single environment may hold only one.
+conflicts = [
+  [
+    { group = "opencv-python" },
+    { group = "opencv-python-headless" },
+  ],
+]
 
 [tool.ruff]
 target-version = "py310"
@@ -160,6 +209,10 @@ lint.select = [
   "W",   # pycodestyle warnings - https://docs.astral.sh/ruff/rules/#pycodestyle-w
 ]
 lint.ignore = []
+lint.per-file-ignores.".github/_tests/**" = [
+  "S101", # Use of `assert` detected: assert in test utilities is safe
+  "S603", # `subprocess` call: subprocess with hardcoded args in test utilities is safe
+]
 lint.per-file-ignores."__init__.py" = [ "E402", "F401" ]
 lint.per-file-ignores."notebooks/**" = [
   "PT018", # Assertion should be broken down into multiple parts
@@ -191,6 +244,11 @@ skip = "*.ipynb"
 count = true
 quiet-level = 3
 
+[tool.docformatter]
+recursive = true
+wrap-summaries = 88
+wrap-descriptions = 88
+
 [tool.mypy]
 mypy_path = "src"
 explicit_package_bases = true
@@ -199,7 +257,7 @@ python_version = "3.10"
 warn_unused_ignores = true
 strict = true
 overrides = [
-  { module = [ "examples.*", "tests.*" ], ignore_errors = true },
+  { module = [ "examples.*" ], ignore_errors = true },
   { module = [ "supervision._cv2" ], warn_unused_ignores = false },
 ]
 
@@ -210,10 +268,20 @@ ini_options.addopts = [
   "--doctest-modules",
   "--color=yes",
 ]
+ini_options.markers = [
+  "integration: tests requiring external integration dependencies",
+  "metrics: tests requiring the optional metrics dependencies (pandas and the reference metric packages)",
+]
 ini_options.filterwarnings = [
   "error::DeprecationWarning",
 ]
 ini_options.doctest_optionflags = "ELLIPSIS NORMALIZE_WHITESPACE"
+
+[tool.phmdoctest]
+markdown_globs = [ "README.md", "docs/**/*.md" ]
+exclude_globs = [ "docs/changelog.md", "docs/changelog/**/*.md" ]
+output_directory = "doc-tests"
+print = [ "summary" ]
 
 [tool.autoflake]
 check = true

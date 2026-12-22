@@ -4,7 +4,7 @@ import numpy as np
 
 from supervision.config import ORIENTED_BOX_COORDINATES
 from supervision.detection.core import Detections
-from supervision.utils.file import (
+from supervision.io.file import (
     find_valid_images_and_annotations,
     read_txt_file,
     save_text_file,
