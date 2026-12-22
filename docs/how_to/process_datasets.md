@@ -129,6 +129,21 @@ The Supervision library provides convenient functions to load datasets in variou
     # 800, 100, 100
     ```
 
+    For segmentation datasets, pass `compact_masks=True` to keep masks as [`sv.CompactMask`](https://supervision.roboflow.com/latest/detection/compact_mask/#supervision.detection.shapes.compact_mask.CompactMask) instead of dense NumPy arrays:
+
+    ```python
+    ds_train = sv.DetectionDataset.from_yolo(
+        images_directory_path=f"{dataset.location}/train/images",
+        annotations_directory_path=f"{dataset.location}/train/labels",
+        data_yaml_path=f"{dataset.location}/data.yaml",
+        compact_masks=True,
+    )
+    ```
+
+    Compact loading is lossless: the masks decode to exactly the pixels of the dense loader. Retained memory is roughly the size of each object's run-length encoding inside its rounded vertex bounds, rather than a full `(N, H, W)` array per image, so the saving depends on mask size and complexity. Each polygon is encoded before the next one is drawn, so the temporary memory used while loading stays bounded by a few frame-sized buffers, however many objects an image has. Images remain lazily loaded, as before. Use `detections.mask.to_dense()` only when a consumer requires a NumPy stack; that allocates full-size masks again.
+
+    The option does not generate masks for box-only datasets unless `force_masks=True` is also set. Empty annotations still have `mask=None`, and OBB annotations never generate masks. The default `compact_masks=False` keeps the existing dense representation.
+
 === "Pascal VOC"
 
     We can do so using the [`sv.DetectionDataset.from_pascal_voc`](https://supervision.roboflow.com/latest/datasets/core/#supervision.dataset.core.DetectionDataset.from_pascal_voc) to load annotations in [Pascal VOC](https://roboflow.com/formats/pascal-voc-xml) format.
@@ -150,7 +165,7 @@ The Supervision library provides convenient functions to load datasets in variou
     )
 
     ds_train.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds_train), len(ds_valid), len(ds_test)
     # 800, 100, 100
@@ -177,7 +192,7 @@ The Supervision library provides convenient functions to load datasets in variou
     )
 
     ds_train.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds_train), len(ds_valid), len(ds_test)
     # 800, 100, 100
@@ -204,34 +219,73 @@ The Supervision library provides convenient functions to load datasets in variou
     )
 
     ds_train.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds_train), len(ds_valid), len(ds_test)
     # 800, 100, 100
     ```
 
-## Split Dataset
+### COCO polygon masks
 
-If your dataset is not already split into train, test, and valid subsets, you can easily do so using the [`sv.DetectionDataset.split`](https://supervision.roboflow.com/latest/datasets/core/#supervision.dataset.core.DetectionDataset.split) method. We can split it as follows, ensuring a random shuffle of the data.
+COCO polygon vertices are points on a continuous boundary. A square from `(1.65, 1.65)` to `(5.65, 5.65)` encloses a 4 × 4 area, so the COCO reference tools, which evaluation metrics are built on, produce a 16-pixel mask for it: a pixel is on when its centre lies inside the boundary. The default `mask_rasterizer="supervision"` rounds each vertex and fills inclusively, treating the rounded vertices as pixel indices, so the same polygon becomes 25 pixels: one extra row and one extra column. The same holds for integer vertices, where `(1, 1)` to `(5, 5)` gives 25 pixels instead of 16. On large objects the difference is small. On small objects it changes mask area and IoU noticeably.
+
+![Animation of one square polygon: "supervision" rounds the vertices and fills 25 pixels, "pycocotools" keeps them continuous and fills the 16 pixels whose centres are inside the boundary, leaving 9 extra pixels and an IoU of 0.64](../assets/coco-polygon-rasterizer.svg){ align=center width="760" }
+
+Pass `mask_rasterizer="pycocotools"` to load polygons the way COCO does. This mode needs the optional extra: `pip install "supervision[coco]"`.
+
+<!--phmdoctest-skip-->
 
 ```python
 import supervision as sv
 
-ds = sv.DetectionDataset(...)
+ds_train = sv.DetectionDataset.from_coco(
+    images_directory_path=f"{dataset.location}/train",
+    annotations_path=f"{dataset.location}/train/_annotations.coco.json",
+    mask_rasterizer="pycocotools",
+)
+```
 
-len(ds)
-# 1000
+!!! warning
+
+    Omitting `mask_rasterizer` still gives the current `"supervision"` masks, but loading a file that contains polygon segmentation now emits a `SupervisionWarnings` warning. The default changes to `"pycocotools"` no earlier than `0.35.0`. Pass `mask_rasterizer="supervision"` to keep today's masks, or `"pycocotools"` to adopt the COCO ones now.
+
+RLE masks decode identically in both modes, and `as_coco` export is unchanged. Use RLE when you need exact masks to survive a round trip through other COCO tools.
+
+## Split Dataset
+
+If your dataset is not already split into train, test, and valid subsets, you can easily do so using the [`sv.DetectionDataset.split`](https://supervision.roboflow.com/latest/datasets/core/#supervision.dataset.core.DetectionDataset.split) method. We can split it as follows, ensuring a random shuffle of the data.
+
+<!--phmdoctest-share-names-->
+
+```python
+from tempfile import TemporaryDirectory
+
+import supervision as sv
+from PIL import Image
+
+image_directory = TemporaryDirectory()
+image_paths = [f"{image_directory.name}/image_{i}.png" for i in range(1000)]
+for image_path in image_paths:
+    Image.new("RGB", (8, 8)).save(image_path)
+
+annotations = {path: sv.Detections.empty() for path in image_paths}
+ds = sv.DetectionDataset(
+    classes=["person"], images=image_paths, annotations=annotations
+)
+
+assert len(ds) == 1000
 
 ds_train, ds = ds.split(split_ratio=0.8, shuffle=True)
 ds_valid, ds_test = ds.split(split_ratio=0.5, shuffle=True)
 
-len(ds_train), len(ds_valid), len(ds_test)
-# 800, 100, 100
+assert (len(ds_train), len(ds_valid), len(ds_test)) == (800, 100, 100)
 ```
 
 ## Merge Dataset
 
 If you have multiple datasets that you would like to merge, you can do so using the [`sv.DetectionDataset.merge`](https://supervision.roboflow.com/latest/datasets/core/#supervision.dataset.core.DetectionDataset.merge) method.
+
+Classes are merged by name: the merged dataset lists each distinct class name once, in sorted order, and remaps every `class_id` to that list. Classes that share a name become one class, whether they come from different datasets or from one dataset, such as a YOLO `data.yaml` with `names: [car, car, person]` or a COCO file with two categories named `car`. To keep such classes apart, give them distinct names before merging.
 
 === "COCO"
 
@@ -260,7 +314,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     ds = sv.DetectionDataset.merge([ds_train, ds_valid, ds_test])
 
     ds.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds)
     # 1000
@@ -296,7 +350,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     ds = sv.DetectionDataset.merge([ds_train, ds_valid, ds_test])
 
     ds.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds)
     # 1000
@@ -321,7 +375,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     )
 
     ds_train.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds_train), len(ds_valid), len(ds_test)
     # 800, 100, 100
@@ -329,7 +383,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     ds = sv.DetectionDataset.merge([ds_train, ds_valid, ds_test])
 
     ds.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds)
     # 1000
@@ -354,7 +408,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     )
 
     ds_train.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds_train), len(ds_valid), len(ds_test)
     # 800, 100, 100
@@ -362,7 +416,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     ds = sv.DetectionDataset.merge([ds_train, ds_valid, ds_test])
 
     ds.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds)
     # 1000
@@ -387,7 +441,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     )
 
     ds_train.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds_train), len(ds_valid), len(ds_test)
     # 800, 100, 100
@@ -395,7 +449,7 @@ If you have multiple datasets that you would like to merge, you can do so using 
     ds = sv.DetectionDataset.merge([ds_train, ds_valid, ds_test])
 
     ds.classes
-    # ['person', 'bicycle', 'car', ...]
+    # class names in sorted order, such as ['bicycle', 'car', 'person', ...]
 
     len(ds)
     # 1000
@@ -407,8 +461,6 @@ There are two ways to loop over a `sv.DetectionDataset`: using a direct [for loo
 
 ```python
 import supervision as sv
-
-ds = sv.DetectionDataset(...)
 
 # Option 1
 for image_path, image, annotations in ds:
@@ -423,6 +475,8 @@ for idx in range(len(ds)):
 ## Visualize Dataset
 
 The Supervision library provides tools for easily visualizing your detection dataset. You can create a grid of annotated images to quickly inspect your data and labels. First, initialize the [`sv.BoxAnnotator`](https://supervision.roboflow.com/latest/detection/annotators/#supervision.annotators.core.BoxAnnotator) and [`sv.LabelAnnotator`](https://supervision.roboflow.com/latest/detection/annotators/#supervision.annotators.core.LabelAnnotator). Then, iterate through a subset of the dataset (e.g., the first 25 images), drawing bounding boxes and class labels on each image. Finally, combine the annotated images into a grid for display.
+
+<!--phmdoctest-skip-->
 
 ```python
 import supervision as sv
@@ -539,6 +593,8 @@ pip install albumentations
 
 Albumentations provides a flexible and powerful API for image augmentation. The core of the library is the [`Compose`](https://albumentations.ai/docs/api-reference/albumentations/core/composition/#Compose) class, which allows you to chain multiple image transformations together. Each transformation is defined using a dedicated class, such as [`HorizontalFlip`](https://albumentations.ai/docs/api-reference/albumentations/augmentations/geometric/flip/#HorizontalFlip), [`RandomBrightnessContrast`](https://albumentations.ai/docs/api-reference/albumentations/augmentations/pixel/transforms/#RandomBrightnessContrast), or [`Perspective`](https://albumentations.ai/docs/api-reference/albumentations/augmentations/geometric/transforms/#Perspective).
 
+<!--phmdoctest-skip-->
+
 ```python
 import albumentations as A
 
@@ -556,6 +612,8 @@ augmentation = A.Compose(
 ```
 
 The key is to set `format='pascal_voc'`, which corresponds to the `[x_min, y_min, x_max, y_max]` bounding box format used in Supervision.
+
+<!--phmdoctest-skip-->
 
 ```python
 import numpy as np
@@ -594,7 +652,7 @@ For detection datasets, supervision supports YOLO, COCO JSON, Pascal VOC, Create
 
 ### Can I merge two datasets together?
 
-Yes. `DetectionDataset.merge([dataset_a, dataset_b])` combines multiple datasets into one. Useful for combining datasets from different sources.
+Yes. `DetectionDataset.merge([dataset_a, dataset_b])` combines multiple datasets into one. Useful for combining datasets from different sources. Classes are merged by name, so classes that share a name, even within one dataset, become one class.
 
 ### What augmentations are available?
 

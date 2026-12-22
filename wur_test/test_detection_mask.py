@@ -3,8 +3,8 @@ import pytest
 from test_utils import mock_detections
 
 from supervision.detection.core import reorder_detections
-from supervision.detection.utils.converters import masks_to_semantic_mask
-from supervision.utils.image import advanced_crop_bbox
+from supervision.detection.shapes.converters import masks_to_semantic_mask
+from supervision.image.ops import advanced_crop_bbox
 
 dummy_mask = np.zeros([100, 100], np.uint8)
 dummy_mask[20:40, 10:30] = 1

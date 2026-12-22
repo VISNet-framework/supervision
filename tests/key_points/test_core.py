@@ -1,16 +1,26 @@
+"""Exercise key point construction, selection and conversion."""
+
+import dataclasses
+import inspect
+import threading
+import warnings
+from contextlib import AbstractContextManager
 from contextlib import nullcontext as DoesNotRaise
+from copy import deepcopy
+from decimal import Decimal
+from typing import Any
 
 import numpy as np
 import pytest
 
-from supervision.key_points.core import KeyPoints
+from supervision.config import (
+    KEYPOINT_COVARIANCE_DATA_FIELD,
+    KEYPOINT_VISIBILITY_DATA_FIELD,
+)
+from supervision.detection.core import Detections
+from supervision.key_points.core import Index1D, Index2D, KeyPoints
 from tests.helpers import (
     _create_key_points,
-    _FakeMediapipeLandmark,
-    _FakeMediapipePose,
-    _FakeMediapipeResults,
-    _FakeYoloNasKeyPoint,
-    _FakeYoloNasKeyPointResults,
 )
 
 KEY_POINTS = _create_key_points(
@@ -26,6 +36,15 @@ KEY_POINTS = _create_key_points(
     ],
     class_id=[0, 1, 2],
 )
+
+
+SINGLE_POSE = _create_key_points(
+    xy=[[[0, 1], [2, 3], [4, 5]]],
+    confidence=[[0.8, 0.2, 0.6]],
+    class_id=[0],
+)
+SINGLE_POSE_CONFIDENCE = SINGLE_POSE.keypoint_confidence
+assert SINGLE_POSE_CONFIDENCE is not None
 
 
 @pytest.mark.parametrize(
@@ -348,27 +367,24 @@ KEY_POINTS = _create_key_points(
             DoesNotRaise(),
         ),  # all-False 2D mask — all rows select 0 keypoints, equal counts → ok
         (
-            _create_key_points(
-                xy=[[[0, 1], [2, 3], [4, 5]]],
-                confidence=[[0.8, 0.2, 0.6]],
-                class_id=[0],
-            ),
-            _create_key_points(
-                xy=[[[0, 1], [2, 3], [4, 5]]],
-                confidence=[[0.8, 0.2, 0.6]],
-                class_id=[0],
-            ).keypoint_confidence
-            > 0.5,
+            SINGLE_POSE,
+            SINGLE_POSE_CONFIDENCE > 0.5,
             _create_key_points(
                 xy=[[[0, 1], [4, 5]]],
                 confidence=[[0.8, 0.6]],
                 class_id=[0],
             ),
             DoesNotRaise(),
-        ),  # kp[kp.confidence > 0.5] — single-object canonical use case
+        ),  # kp[kp.keypoint_confidence > 0.5] — single-object canonical use case
     ],
 )
-def test_key_points_getitem(key_points, index, expected_result, exception):
+def test_key_points_getitem(
+    key_points: KeyPoints,
+    index: Index1D | Index2D,
+    expected_result: KeyPoints | None,
+    exception: AbstractContextManager[object],
+) -> None:
+    """Index skeletons and anchors while preserving their associated fields."""
     with exception:
         result = key_points[index]
         assert result == expected_result
@@ -420,12 +436,18 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
 )
 
 
+DETECTION_CONFIDENCE = KEY_POINTS_WITH_DET_CONF.detection_confidence
+assert DETECTION_CONFIDENCE is not None
+DETECTION_CLASS_ID = KEY_POINTS_WITH_DET_CONF.class_id
+assert DETECTION_CLASS_ID is not None
+
+
 @pytest.mark.parametrize(
     ("key_points", "index", "expected_result"),
     [
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            KEY_POINTS_WITH_DET_CONF.detection_confidence > 0.5,
+            DETECTION_CONFIDENCE > 0.5,
             _create_key_points(
                 xy=[
                     [[0, 1], [2, 3], [4, 5]],
@@ -439,7 +461,7 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            KEY_POINTS_WITH_DET_CONF.class_id == 0,
+            DETECTION_CLASS_ID == 0,
             _create_key_points(
                 xy=[
                     [[0, 1], [2, 3], [4, 5]],
@@ -453,7 +475,7 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            KEY_POINTS_WITH_DET_CONF.class_id == 1,
+            DETECTION_CLASS_ID == 1,
             _create_key_points(
                 xy=[[[10, 11], [12, 13], [14, 15]]],
                 confidence=[[0.7, 0.9, 0.3]],
@@ -464,8 +486,7 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            (KEY_POINTS_WITH_DET_CONF.detection_confidence > 0.5)
-            & (KEY_POINTS_WITH_DET_CONF.class_id == 0),
+            (DETECTION_CONFIDENCE > 0.5) & (DETECTION_CLASS_ID == 0),
             _create_key_points(
                 xy=[
                     [[0, 1], [2, 3], [4, 5]],
@@ -479,7 +500,7 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            KEY_POINTS_WITH_DET_CONF.detection_confidence > 0.99,
+            DETECTION_CONFIDENCE > 0.99,
             KeyPoints(
                 xy=np.zeros((0, 3, 2), dtype=np.float32),
                 keypoint_confidence=np.zeros((0, 3), dtype=np.float32),
@@ -490,7 +511,7 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            KEY_POINTS_WITH_DET_CONF.class_id == 99,
+            DETECTION_CLASS_ID == 99,
             KeyPoints(
                 xy=np.zeros((0, 3, 2), dtype=np.float32),
                 keypoint_confidence=np.zeros((0, 3), dtype=np.float32),
@@ -507,7 +528,7 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
         pytest.param(
             KEY_POINTS_WITH_DET_CONF,
-            KEY_POINTS_WITH_DET_CONF.detection_confidence > 0.0,
+            DETECTION_CONFIDENCE > 0.0,
             KEY_POINTS_WITH_DET_CONF,
             id="filter-keeps-all-when-all-pass",
         ),
@@ -535,16 +556,447 @@ KEY_POINTS_WITH_DET_CONF = _create_key_points(
         ),
     ],
 )
-def test_key_points_getitem_detection_level(key_points, index, expected_result):
+def test_key_points_getitem_detection_level(
+    key_points: KeyPoints, index: Index1D, expected_result: KeyPoints
+) -> None:
     """Detection-level filtering mirrors Detections API patterns."""
     result = key_points[index]
     assert result == expected_result
 
 
+class TestKeyPointsSetItem:
+    """Tests for assigning `data` values through `KeyPoints.__setitem__`."""
+
+    @staticmethod
+    def _two_skeletons() -> KeyPoints:
+        """Build a two-object KeyPoints with one `name` entry per object."""
+        xy = np.array(
+            [[[10, 10], [20, 20]], [[30, 30], [40, 40]]],
+            dtype=np.float32,
+        )
+        key_points = KeyPoints(xy=xy, class_id=np.array([0, 1]))
+        key_points["name"] = ["a", "b"]
+        return key_points
+
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            pytest.param(
+                ["a", "b", "c"],
+                r"Shape of np.ndarray for key 'new' must be \(2,\)",
+                id="long-list",
+            ),
+            pytest.param(
+                ["a"],
+                r"Shape of np.ndarray for key 'new' must be \(2,\)",
+                id="short-list",
+            ),
+            pytest.param(
+                [],
+                r"Shape of np.ndarray for key 'new' must be \(2,\)",
+                id="empty-list",
+            ),
+            pytest.param(
+                np.array(["a", "b", "c"]),
+                r"Shape of np.ndarray for key 'new' must be \(2,\)",
+                id="long-1d-array",
+            ),
+            pytest.param(
+                np.array(["a"]),
+                r"Shape of np.ndarray for key 'new' must be \(2,\)",
+                id="short-1d-array",
+            ),
+            pytest.param(
+                np.zeros((3, 2)),
+                r"First dimension of np.ndarray for key 'new' must have size 2",
+                id="wrong-first-dimension-2d-array",
+            ),
+        ],
+    )
+    def test_rejects_value_with_wrong_length(self, value: Any, message: str) -> None:
+        """Assigning a value whose length differs from `len(key_points)` raises."""
+        key_points = self._two_skeletons()
+
+        with pytest.raises(ValueError, match=message):
+            key_points["new"] = value
+
+    def test_failed_assignment_leaves_data_unchanged(self) -> None:
+        """A rejected assignment neither adds a new key nor overwrites an old one."""
+        key_points = self._two_skeletons()
+
+        with pytest.raises(ValueError, match=r"key 'new' must be \(2,\)"):
+            key_points["new"] = ["a", "b", "c"]
+        with pytest.raises(ValueError, match=r"key 'name' must be \(2,\)"):
+            key_points["name"] = np.array(["x"])
+
+        assert list(key_points.data) == ["name"]
+        np.testing.assert_array_equal(key_points.data["name"], np.array(["a", "b"]))
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(["x", "y"], id="list"),
+            pytest.param(np.array(["x", "y"]), id="1d-array"),
+            pytest.param(np.zeros((2, 2)), id="per-keypoint-2d-array"),
+            pytest.param(np.zeros((2, 2, 3)), id="per-keypoint-3d-array"),
+        ],
+    )
+    def test_accepts_value_with_matching_length(self, value: Any) -> None:
+        """A list or array with one entry per object is stored as an array."""
+        key_points = self._two_skeletons()
+
+        key_points["name"] = value
+
+        np.testing.assert_array_equal(key_points.data["name"], np.asarray(value))
+
+    @pytest.mark.skipif(
+        np.lib.NumpyVersion(np.__version__) < "1.24.0",
+        reason="NumPy < 1.24 builds an object array from entries of different shapes",
+    )
+    def test_keeps_list_with_entries_of_different_shapes(self) -> None:
+        """Ragged lists retain their values and compare equal across copies."""
+        key_points = self._two_skeletons()
+        value = [["left"], ["left", "right"]]
+
+        key_points["tags"] = value
+
+        assert isinstance(key_points.data["tags"], list)
+        assert key_points.data["tags"] == value
+        assert key_points == key_points
+        assert key_points == deepcopy(key_points)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(1, id="scalar"),
+            pytest.param("ab", id="string"),
+            pytest.param(("a", "b"), id="tuple"),
+        ],
+    )
+    def test_rejects_value_is_not_list_or_ndarray(self, value: Any) -> None:
+        """Values other than lists and arrays raise `TypeError`, as in Detections."""
+        key_points = self._two_skeletons()
+
+        with pytest.raises(TypeError, match=r"Value must be a np\.ndarray or a list"):
+            key_points["new"] = value
+
+    def test_empty_key_points_accepts_empty_list(self) -> None:
+        """An empty KeyPoints accepts a zero-length value and rejects a longer one."""
+        key_points = KeyPoints.empty()
+
+        key_points["name"] = []
+
+        assert len(key_points.data["name"]) == 0
+        with pytest.raises(ValueError, match=r"must be \(0,\)"):
+            key_points["other"] = ["a"]
+
+
+class TestKeyPointsSelect:
+    """Tests for selecting individual keypoints without losing their fields."""
+
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_rejects_mismatched_numpy_boolean_list(self, axis: int) -> None:
+        """Reject NumPy boolean scalar lists that do not match the selected axis."""
+        key_points = KeyPoints(xy=np.zeros((2, 3, 2)))
+        mask = [np.bool_(True)]
+        index = (mask, [0]) if axis == 0 else ([0], mask)
+
+        with pytest.raises(IndexError, match="boolean index"):
+            # The runtime accepts lists of NumPy booleans as masks.
+            key_points.select(index)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("axis", [0, 1])
+    def test_selects_with_numpy_boolean_list(self, axis: int) -> None:
+        """Select matching entries using a list of NumPy boolean scalars."""
+        xy = np.arange(12).reshape(2, 3, 2)
+        key_points = KeyPoints(xy=xy)  # type: ignore[arg-type]
+        mask = [np.bool_(True)] + [np.bool_(False)] * (key_points.xy.shape[axis] - 1)
+        index = (mask, [0]) if axis == 0 else ([0], mask)
+
+        # The runtime accepts lists of NumPy booleans as masks.
+        result = key_points.select(index)  # type: ignore[arg-type]
+
+        np.testing.assert_array_equal(result.xy, key_points.xy[:1, :1])
+
+    @pytest.mark.parametrize("method", ["select", "__getitem__"])
+    @pytest.mark.parametrize("axis", [0, 1])
+    @pytest.mark.parametrize("as_array", [False, True])
+    @pytest.mark.parametrize("too_long", [False, True])
+    @pytest.mark.parametrize("all_false", [False, True])
+    def test_rejects_mismatched_boolean_mask_length(
+        self,
+        method: str,
+        axis: int,
+        as_array: bool,
+        too_long: bool,
+        all_false: bool,
+    ) -> None:
+        """Reject nonempty boolean masks that do not match their selected axis."""
+        key_points = KeyPoints(xy=np.arange(12, dtype=float).reshape(2, 3, 2))
+        mask_length = key_points.xy.shape[axis] + (1 if too_long else -1)
+        mask = [False] * mask_length
+        if not all_false:
+            mask[0] = True
+        selector = np.array(mask) if as_array else mask
+        index = selector if axis == 0 else (slice(None), selector)
+
+        with pytest.raises(IndexError, match="boolean index"):
+            getattr(key_points, method)(index)
+
+    @pytest.mark.parametrize("axis", [0, 1])
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_empty_boolean_mask_preserves_axis_shape(
+        self, axis: int, empty: bool
+    ) -> None:
+        """An empty boolean mask remains a valid selection of no entries."""
+        xy = np.zeros((0 if empty else 2, 3, 2), dtype=np.float32)
+        key_points = KeyPoints(xy=xy)
+        selector = np.array([], dtype=bool)
+        index = selector if axis == 0 else (slice(None), selector)
+
+        result = key_points.select(index)
+
+        expected_shape = (0, 3, 2) if axis == 0 else (xy.shape[0], 0, 2)
+        assert result.xy.shape == expected_shape
+
+    @pytest.mark.parametrize("method", ["select", "__getitem__"])
+    @pytest.mark.parametrize("row", [0, -1])
+    @pytest.mark.parametrize(
+        "anchors",
+        [
+            pytest.param([2, 0], id="integer-list"),
+            pytest.param(np.array([2, 0]), id="integer-array"),
+            pytest.param([True, False, True], id="boolean-list"),
+            pytest.param(np.array([True, False, True]), id="boolean-array"),
+        ],
+    )
+    def test_scalar_array_row_with_multiple_anchors(
+        self, method: str, row: int, anchors: Any
+    ) -> None:
+        """Scalar array rows retain aligned fields when selecting multiple joints."""
+        xy = np.arange(18, dtype=np.float32).reshape(2, 3, 3)
+        keypoint_confidence = np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+        visible = np.array([[True, False, True], [False, True, False]])
+        key_points = KeyPoints(
+            xy=xy,
+            keypoint_confidence=keypoint_confidence,
+            visible=visible,
+            class_id=np.array([2, 3]),
+            detection_confidence=np.array([0.7, 0.8]),
+            data={"names": ["first", "second"], "id": np.array([10, 20])},
+        )
+
+        result = getattr(key_points, method)((np.array(row), anchors))
+
+        np.testing.assert_array_equal(result.xy, xy[row, anchors][None, ...])
+        np.testing.assert_array_equal(
+            result.keypoint_confidence, keypoint_confidence[row, anchors][None, ...]
+        )
+        np.testing.assert_array_equal(result.visible, visible[row, anchors][None, ...])
+        np.testing.assert_array_equal(result.class_id, [2 if row == 0 else 3])
+        np.testing.assert_array_equal(
+            result.detection_confidence, [0.7 if row == 0 else 0.8]
+        )
+        np.testing.assert_array_equal(result.data["id"], [10 if row == 0 else 20])
+        assert result.data["names"] == ["first" if row == 0 else "second"]
+
+    @pytest.mark.parametrize(
+        "anchor_index",
+        [
+            pytest.param([0, 1], id="list"),
+            pytest.param(0, id="integer"),
+            pytest.param(np.int64(0), id="numpy-integer"),
+            pytest.param(np.array([0, 1]), id="integer-array"),
+            pytest.param([True, False], id="boolean-list"),
+            pytest.param(np.array([True, False]), id="boolean-array"),
+        ],
+    )
+    def test_keypoint_selection_on_empty_result_stays_empty(
+        self, anchor_index: Any
+    ) -> None:
+        """Selecting joints on a frame without poses returns an empty result."""
+        key_points = KeyPoints.empty()
+
+        result = key_points[:, anchor_index]
+
+        assert isinstance(result, KeyPoints)
+        assert result.is_empty()
+        assert result.xy.shape == (0, 0, 2)
+
+    @pytest.mark.parametrize("empty", [True, False])
+    def test_zero_step_anchor_slice_raises(self, empty: bool) -> None:
+        """Reject a zero-step anchor slice for empty and populated results."""
+        key_points = KeyPoints.empty() if empty else KeyPoints(xy=np.zeros((1, 2, 2)))
+
+        with pytest.raises(ValueError, match="slice step cannot be zero"):
+            key_points[:, ::0]
+
+    @pytest.mark.parametrize("method", ["select", "__getitem__"])
+    @pytest.mark.parametrize("coordinate_count", [2, 3])
+    @pytest.mark.parametrize("with_fields", [False, True])
+    @pytest.mark.parametrize(
+        "row_index",
+        [
+            1,
+            pytest.param(np.int64(1), id="numpy-integer"),
+            pytest.param(np.array(1), id="zero-dimensional-array"),
+            pytest.param(np.int32(-1), id="negative-numpy-integer"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "anchor_index",
+        [1, pytest.param(np.int64(1), id="numpy-integer")],
+    )
+    def test_preserves_coordinates_and_fields(
+        self,
+        method: str,
+        coordinate_count: int,
+        with_fields: bool,
+        row_index: int | np.integer | np.ndarray,
+        anchor_index: int | np.integer,
+    ) -> None:
+        """Single-point selection retains coordinate depth and aligned fields."""
+        xy = np.arange(6 * coordinate_count, dtype=np.float32).reshape(
+            2, 3, coordinate_count
+        )
+        key_points = KeyPoints(xy=xy)
+        if with_fields:
+            key_points = KeyPoints(
+                xy=xy,
+                keypoint_confidence=np.array([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]),
+                detection_confidence=np.array([0.7, 0.8]),
+                visible=np.array([[True, False, True], [False, True, False]]),
+                class_id=np.array([2, 3]),
+                data={"names": ["first", "second"], "id": np.array([10, 20])},
+            )
+        select = getattr(key_points, method)
+
+        result = select((row_index, anchor_index))
+
+        np.testing.assert_array_equal(result.xy, xy[1:2, 1:2, :])
+        assert result.xy.shape == (1, 1, coordinate_count)
+        assert result.xy.dtype == xy.dtype
+        if with_fields:
+            np.testing.assert_array_equal(result.keypoint_confidence, [[0.5]])
+            np.testing.assert_array_equal(result.detection_confidence, [0.8])
+            np.testing.assert_array_equal(result.visible, [[True]])
+            np.testing.assert_array_equal(result.class_id, [3])
+            np.testing.assert_array_equal(result.data["id"], [20])
+            assert result.data["names"] == ["second"]
+        else:
+            assert result.keypoint_confidence is None
+            assert result.detection_confidence is None
+            assert result.visible is None
+            assert result.class_id is None
+            assert result.data == {}
+
+
+class TestKeyPointsSelectKeypointAlignedData:
+    """Tests that keypoint-aligned ``data`` fields follow keypoint-axis selection."""
+
+    @pytest.mark.parametrize(
+        ("index", "expected"),
+        [
+            pytest.param(
+                (slice(None), [2, 1, 0]), [[0, 1, 2], [1, 2, 0]], id="reorder"
+            ),
+            pytest.param((slice(None), [0, 2]), [[2, 0], [0, 1]], id="subset"),
+            pytest.param(
+                (slice(None), np.array([True, False, True])),
+                [[2, 0], [0, 1]],
+                id="boolean-mask",
+            ),
+            pytest.param((np.array(1), [2, 0]), [[1, 0]], id="scalar-array-row"),
+            pytest.param((0, 1), [[1]], id="single-keypoint"),
+            pytest.param(([1, 0], 2), [[1], [0]], id="scalar-keypoint"),
+        ],
+    )
+    def test_indexes_visibility_along_keypoint_axis(
+        self, index: Any, expected: list[list[int]]
+    ) -> None:
+        """The visibility field is selected along the keypoint axis, like ``visible``.
+
+        Selected by skeleton only, a reordered or narrowed annotation would keep stale
+        flags against moved coordinates and export them as such.
+        """
+        flags = np.array([[2, 1, 0], [0, 2, 1]], dtype=np.float32)
+        key_points = KeyPoints(
+            xy=np.arange(12, dtype=np.float32).reshape(2, 3, 2),
+            visible=flags > 0,
+            data={KEYPOINT_VISIBILITY_DATA_FIELD: flags},
+        )
+
+        result = key_points[index]
+
+        assert isinstance(result, KeyPoints)
+        np.testing.assert_array_equal(
+            result.data[KEYPOINT_VISIBILITY_DATA_FIELD], expected
+        )
+
+    def test_two_dimensional_mask_selects_visibility_per_skeleton(self) -> None:
+        """A 2D boolean mask picks each skeleton's own visibility values."""
+        flags = np.array([[2, 1, 0], [0, 2, 1]], dtype=np.float32)
+        key_points = KeyPoints(
+            xy=np.arange(12, dtype=np.float32).reshape(2, 3, 2),
+            data={KEYPOINT_VISIBILITY_DATA_FIELD: flags},
+        )
+        mask = np.array([[True, False, True], [False, True, True]])
+
+        result = key_points[mask]
+
+        assert isinstance(result, KeyPoints)
+        np.testing.assert_array_equal(
+            result.data[KEYPOINT_VISIBILITY_DATA_FIELD], [[2, 0], [2, 1]]
+        )
+
+    @pytest.mark.parametrize(
+        ("index", "expected"),
+        [
+            pytest.param(([1, 0], [2]), [1, 2], id="reordered-rows"),
+            pytest.param(
+                np.array([[True, False, False], [False, False, True]]),
+                [2, 1],
+                id="per-row-mask",
+            ),
+        ],
+    )
+    def test_keeps_per_object_visibility(
+        self, index: Index1D | Index2D, expected: list[int]
+    ) -> None:
+        """Visibility without a joint axis follows only the selected objects."""
+        key_points = KeyPoints(
+            xy=np.zeros((2, 3, 2)),
+            data={KEYPOINT_VISIBILITY_DATA_FIELD: np.array([2, 1])},
+        )
+
+        result = key_points.select(index)
+
+        np.testing.assert_array_equal(
+            result.data[KEYPOINT_VISIBILITY_DATA_FIELD], expected
+        )
+
+    def test_keeps_other_data_fields_row_aligned(self) -> None:
+        """A field not registered as keypoint-aligned is indexed by skeleton only.
+
+        A per-skeleton box is as wide as a 4-keypoint skeleton, so the width of a value
+        must not decide whether it follows the keypoint axis.
+        """
+        boxes = np.array([[0, 0, 4, 4], [1, 1, 5, 5]], dtype=np.float32)
+        key_points = KeyPoints(
+            xy=np.zeros((2, 4, 2), dtype=np.float32), data={"xyxy": boxes}
+        )
+
+        result = key_points[:, [3, 2, 1, 0]]
+
+        assert isinstance(result, KeyPoints)
+        np.testing.assert_array_equal(result.data["xyxy"], boxes)
+
+
 class TestKeyPointsVisible:
     """Tests for the `visible` mask field on KeyPoints."""
 
-    def test_visible_defaults_to_none(self):
+    def test_visible_defaults_to_none(self) -> None:
+        """Visibility is optional when creating keypoints."""
         kp = _create_key_points(
             xy=[[[0, 1], [2, 3]]],
             confidence=[[0.9, 0.8]],
@@ -552,17 +1004,21 @@ class TestKeyPointsVisible:
         )
         assert kp.visible is None
 
-    def test_visible_set_from_confidence_threshold(self):
+    def test_visible_set_from_confidence_threshold(self) -> None:
+        """Set visibility by applying a threshold to joint confidence."""
         kp = _create_key_points(
             xy=[[[0, 1], [2, 3], [4, 5]]],
             confidence=[[0.9, 0.1, 0.6]],
             class_id=[0],
         )
-        kp.visible = kp.keypoint_confidence > 0.5
+        confidence = kp.keypoint_confidence
+        assert confidence is not None
+        kp.visible = confidence > 0.5
         expected = np.array([[True, False, True]])
         np.testing.assert_array_equal(kp.visible, expected)
 
-    def test_visible_preserved_on_skeleton_filter(self):
+    def test_visible_preserved_on_skeleton_filter(self) -> None:
+        """Keep the visibility mask for skeletons remaining after filtering."""
         kp = _create_key_points(
             xy=[
                 [[0, 1], [2, 3]],
@@ -573,58 +1029,76 @@ class TestKeyPointsVisible:
             detection_confidence=[0.95, 0.40],
             visible=[[True, False], [False, True]],
         )
-        result = kp[kp.detection_confidence > 0.5]
+        confidence = kp.detection_confidence
+        assert confidence is not None
+        result = kp[confidence > 0.5]
+        assert isinstance(result, KeyPoints)
         assert result.visible is not None
         np.testing.assert_array_equal(result.visible, np.array([[True, False]]))
 
-    def test_visible_preserved_on_int_index(self):
+    @pytest.mark.parametrize(
+        ("key_points", "index", "expected"),
+        [
+            pytest.param(
+                _create_key_points(
+                    xy=[[[0, 1], [2, 3]], [[10, 11], [12, 13]]],
+                    confidence=[[0.9, 0.1], [0.3, 0.8]],
+                    class_id=[0, 1],
+                    visible=[[True, False], [False, True]],
+                ),
+                0,
+                [[True, False]],
+                id="int-index-selects-one-skeleton",
+            ),
+            pytest.param(
+                _create_key_points(
+                    xy=[[[0, 1], [2, 3], [4, 5]]],
+                    confidence=[[0.9, 0.1, 0.6]],
+                    class_id=[0],
+                    visible=[[True, False, True]],
+                ),
+                (slice(None), [0, 2]),
+                [[True, True]],
+                id="anchor-slice-follows-coordinates",
+            ),
+            pytest.param(
+                _create_key_points(
+                    xy=[
+                        [[0, 1], [2, 3], [4, 5]],
+                        [[10, 11], [12, 13], [14, 15]],
+                    ],
+                    confidence=[[0.9, 0.1, 0.6], [0.7, 0.2, 0.8]],
+                    class_id=[0, 1],
+                    visible=[[True, False, True], [True, False, True]],
+                ),
+                np.array([[True, False, True], [True, False, True]]),
+                [[True, True], [True, True]],
+                id="2d-bool-mask-selects-same-joints",
+            ),
+        ],
+    )
+    def test_visible_follows_selected_entries(
+        self, key_points: KeyPoints, index: Any, expected: list[list[bool]]
+    ) -> None:
+        """Visibility mask is selected along same entries as coordinates."""
+        result = key_points[index]
+
+        assert isinstance(result, KeyPoints)
+        assert result.visible is not None
+        np.testing.assert_array_equal(result.visible, np.array(expected))
+
+    def test_visible_none_stays_none_on_filter(self) -> None:
+        """Filtering preserves absent visibility."""
         kp = _create_key_points(
             xy=[[[0, 1], [2, 3]], [[10, 11], [12, 13]]],
-            confidence=[[0.9, 0.1], [0.3, 0.8]],
-            class_id=[0, 1],
-            visible=[[True, False], [False, True]],
-        )
-        result = kp[0]
-        assert result.visible is not None
-        np.testing.assert_array_equal(result.visible, np.array([[True, False]]))
-
-    def test_visible_preserved_on_anchor_slice(self):
-        kp = _create_key_points(
-            xy=[[[0, 1], [2, 3], [4, 5]]],
-            confidence=[[0.9, 0.1, 0.6]],
-            class_id=[0],
-            visible=[[True, False, True]],
-        )
-        result = kp[:, [0, 2]]
-        assert result.visible is not None
-        np.testing.assert_array_equal(result.visible, np.array([[True, True]]))
-
-    def test_visible_preserved_on_2d_bool_mask(self):
-        kp = _create_key_points(
-            xy=[
-                [[0, 1], [2, 3], [4, 5]],
-                [[10, 11], [12, 13], [14, 15]],
-            ],
-            confidence=[[0.9, 0.1, 0.6], [0.7, 0.2, 0.8]],
-            class_id=[0, 1],
-            visible=[[True, False, True], [True, False, True]],
-        )
-        mask = np.array([[True, False, True], [True, False, True]])
-        result = kp[mask]
-        assert result.visible is not None
-        np.testing.assert_array_equal(
-            result.visible, np.array([[True, True], [True, True]])
-        )
-
-    def test_visible_none_stays_none_on_filter(self):
-        kp = _create_key_points(
-            xy=[[[0, 1], [2, 3]], [[10, 11], [12, 13]]],
             class_id=[0, 1],
         )
         result = kp[0]
+        assert isinstance(result, KeyPoints)
         assert result.visible is None
 
-    def test_equality_with_visible(self):
+    def test_equality_with_visible(self) -> None:
+        """Compare visibility masks as part of keypoint equality."""
         kp1 = _create_key_points(
             xy=[[[0, 1], [2, 3]]],
             class_id=[0],
@@ -643,7 +1117,8 @@ class TestKeyPointsVisible:
         assert kp1 == kp2
         assert kp1 != kp3
 
-    def test_equality_visible_none_vs_set(self):
+    def test_equality_visible_none_vs_set(self) -> None:
+        """Distinguish absent visibility from an explicit mask."""
         kp1 = _create_key_points(
             xy=[[[0, 1], [2, 3]]],
             class_id=[0],
@@ -656,7 +1131,7 @@ class TestKeyPointsVisible:
         assert kp1 != kp2
 
 
-def test_key_points_empty():
+def test_key_points_empty() -> None:
     """Test the creation and behavior of an empty KeyPoints object."""
     empty_key_points = KeyPoints.empty()
     assert len(empty_key_points) == 0
@@ -664,7 +1139,18 @@ def test_key_points_empty():
     assert empty_key_points.xy.shape == (0, 0, 2)
 
 
-def test_key_points_is_empty():
+@pytest.mark.parametrize("field", ["detection_confidence", "keypoint_confidence"])
+def test_key_points_empty_filters_by_confidence(field: str) -> None:
+    """A frame without poses filters by confidence like a frame with poses."""
+    key_points = KeyPoints.empty()
+
+    filtered = key_points[getattr(key_points, field) > 0.5]
+
+    assert isinstance(filtered, KeyPoints)
+    assert filtered.is_empty()
+
+
+def test_key_points_is_empty() -> None:
     """Test the is_empty method for KeyPoints objects."""
     empty_key_points = KeyPoints.empty()
     assert empty_key_points.is_empty()
@@ -677,7 +1163,7 @@ def test_key_points_is_empty():
     assert not non_empty_key_points.is_empty()
 
 
-def test_key_points_zero_length_slice_is_empty():
+def test_key_points_zero_length_slice_is_empty() -> None:
     """A filtered KeyPoints object with zero rows is empty."""
     key_points = _create_key_points(
         xy=[[[0, 1], [2, 3]]],
@@ -685,10 +1171,13 @@ def test_key_points_zero_length_slice_is_empty():
         class_id=[0],
     )
 
-    assert key_points[np.array([], dtype=int)].is_empty()
+    result = key_points[np.array([], dtype=int)]
+
+    assert isinstance(result, KeyPoints)
+    assert result.is_empty()
 
 
-def test_key_points_setitem():
+def test_key_points_setitem() -> None:
     """Test the __setitem__ method for KeyPoints objects."""
     key_points = _create_key_points(
         xy=[[[0, 1], [2, 3]]],
@@ -701,122 +1190,10 @@ def test_key_points_setitem():
     assert np.array_equal(key_points.data["custom_data"], np.array(["value1"]))
 
     with pytest.raises(TypeError, match=r"Value must be a np\.ndarray or a list"):
-        key_points["invalid_data"] = 123
+        key_points["invalid_data"] = 123  # type: ignore[assignment]
 
 
-@pytest.mark.parametrize(
-    ("key_points", "expected_xyxy", "expected_confidence", "expected_class_id"),
-    [
-        (
-            _create_key_points(
-                xy=[[[0, 1], [2, 3], [4, 5]]],
-                confidence=[[0.8, 0.9, 0.7]],
-                class_id=[0],
-            ),
-            np.array([[0, 1, 4, 5]], dtype=np.float32),
-            np.array([0.8], dtype=np.float32),
-            np.array([0]),
-        ),
-        (
-            _create_key_points(
-                xy=[[[0, 0], [2, 3], [4, 5]]],
-                confidence=[[0.8, 0.9, 0.7]],
-                class_id=[0],
-            ),
-            np.array([[2, 3, 4, 5]], dtype=np.float32),
-            np.array([0.8], dtype=np.float32),
-            np.array([0]),
-        ),
-    ],
-)
-def test_key_points_as_detections(
-    key_points, expected_xyxy, expected_confidence, expected_class_id
-):
-    """Test the as_detections method for KeyPoints objects."""
-    detections = key_points.as_detections()
-    assert len(detections) == len(expected_xyxy)
-    assert np.array_equal(detections.xyxy, expected_xyxy)
-    assert np.allclose(detections.confidence, expected_confidence)
-    assert np.array_equal(detections.class_id, expected_class_id)
-
-
-def test_key_points_as_detections_empty():
-    """Test the as_detections method for empty KeyPoints objects."""
-    empty_key_points = KeyPoints.empty()
-    empty_detections = empty_key_points.as_detections()
-    assert empty_detections.is_empty()
-
-
-def test_key_points_as_detections_ignores_missing_keypoints():
-    """A [0, 0] keypoint is treated as missing and excluded from the box."""
-    key_points = _create_key_points(
-        xy=[[[0, 0], [10, 20], [30, 40]]],
-        confidence=[[0.0, 0.8, 0.6]],
-        class_id=[0],
-    )
-
-    detections = key_points.as_detections()
-
-    assert np.array_equal(detections.xyxy, np.array([[10, 20, 30, 40]]))
-
-
-def test_key_points_as_detections_uses_detection_confidence():
-    """detection_confidence is preferred over the keypoint-confidence mean."""
-    key_points = _create_key_points(
-        xy=[[[10, 20], [30, 40]]],
-        confidence=[[0.1, 0.2]],
-        class_id=[0],
-        detection_confidence=[0.95],
-    )
-
-    detections = key_points.as_detections()
-
-    assert np.allclose(detections.confidence, np.array([0.95], dtype=np.float32))
-
-
-def test_key_points_as_detections_selected_keypoint_indices():
-    """Only the selected keypoints contribute to the bounding box."""
-    key_points = _create_key_points(
-        xy=[[[0, 0], [10, 20], [30, 40], [100, 100]]],
-        confidence=[[0.5, 0.8, 0.6, 0.9]],
-        class_id=[0],
-    )
-
-    detections = key_points.as_detections(selected_keypoint_indices=[1, 2])
-
-    assert np.array_equal(detections.xyxy, np.array([[10, 20, 30, 40]]))
-
-
-def test_key_points_as_detections_confidence_over_selected_indices():
-    """Confidence mean uses only the selected keypoint columns, not all."""
-    key_points = _create_key_points(
-        xy=[[[0, 0], [10, 20], [30, 40], [100, 100]]],
-        confidence=[[0.5, 0.8, 0.6, 0.9]],
-        class_id=[0],
-    )
-
-    detections = key_points.as_detections(selected_keypoint_indices=[1, 2])
-
-    expected_confidence = np.mean([0.8, 0.6], dtype=np.float32)
-    assert np.isclose(detections.confidence[0], expected_confidence)
-
-
-def test_key_points_as_detections_mixed_valid_invalid_batch():
-    """Batch with one all-zero skeleton: invalid skeleton gets box zeroed."""
-    key_points = _create_key_points(
-        xy=[[[0, 0], [0, 0]], [[10, 20], [30, 40]]],
-        confidence=[[0.0, 0.0], [0.8, 0.6]],
-        class_id=[0, 1],
-    )
-
-    detections = key_points.as_detections()
-
-    # Only the skeleton with at least one valid keypoint survives
-    assert len(detections) == 1
-    assert np.array_equal(detections.xyxy, np.array([[10, 20, 30, 40]]))
-
-
-def test_key_points_getitem_empty_list():
+def test_key_points_getitem_empty_list() -> None:
     """Selecting with an empty list returns an empty KeyPoints, like Detections."""
     key_points = _create_key_points(
         xy=[[[1, 2], [3, 4]], [[5, 6], [7, 8]]],
@@ -825,115 +1202,9 @@ def test_key_points_getitem_empty_list():
 
     result = key_points[[]]
 
+    assert isinstance(result, KeyPoints)
     assert len(result) == 0
     assert result.is_empty()
-
-
-@pytest.mark.parametrize(
-    "selected_keypoint_indices",
-    [
-        pytest.param(np.array([0, 1]), id="numpy-array"),
-        pytest.param(iter([0, 1]), id="generator"),
-        pytest.param((0, 1), id="tuple"),
-    ],
-)
-def test_key_points_as_detections_index_container_types(selected_keypoint_indices):
-    """selected_keypoint_indices accepts any Iterable[int] container type."""
-    key_points = _create_key_points(
-        xy=[[[10, 10], [20, 20], [30, 15]]],
-        class_id=[0],
-    )
-
-    detections = key_points.as_detections(
-        selected_keypoint_indices=selected_keypoint_indices,
-    )
-
-    assert np.array_equal(detections.xyxy, np.array([[10, 10, 20, 20]]))
-
-
-def test_key_points_as_detections_empty_indices_selects_all():
-    """An empty selected_keypoint_indices behaves like None (selects all)."""
-    key_points = _create_key_points(
-        xy=[[[10, 10], [20, 20], [30, 15]]],
-        confidence=[[0.1, 0.3, 0.5]],
-        class_id=[0],
-        detection_confidence=[0.9],
-    )
-    key_points["custom_data"] = ["person"]
-
-    all_selected = key_points.as_detections()
-    empty_list_selected = key_points.as_detections(selected_keypoint_indices=[])
-
-    assert np.array_equal(all_selected.xyxy, empty_list_selected.xyxy)
-    assert np.array_equal(all_selected.confidence, empty_list_selected.confidence)
-    assert np.array_equal(all_selected.class_id, empty_list_selected.class_id)
-    assert np.array_equal(
-        all_selected.data["custom_data"], empty_list_selected.data["custom_data"]
-    )
-
-
-@pytest.mark.parametrize(
-    ("xy", "expected_xyxy"),
-    [
-        pytest.param(
-            [[[10, 20], [30, 20]]],
-            np.array([[10, 20, 30, 20]]),
-            id="collinear-keypoints",
-        ),
-        pytest.param(
-            [[[15, 25]]],
-            np.array([[15, 25, 15, 25]]),
-            id="single-keypoint",
-        ),
-    ],
-)
-def test_key_points_as_detections_keeps_degenerate_skeletons(xy, expected_xyxy):
-    """A skeleton with valid keypoints keeps its box even when the area is zero."""
-    key_points = _create_key_points(xy=xy, class_id=[0])
-
-    detections = key_points.as_detections()
-
-    assert len(detections) == 1
-    assert np.array_equal(detections.xyxy, expected_xyxy)
-
-
-def test_key_points_as_detections_filters_invalid_and_aligns_degenerate_metadata():
-    """Invalid skeletons are removed while valid degenerate metadata stays aligned."""
-    key_points = _create_key_points(
-        xy=[
-            [[0, 0], [0, 0]],
-            [[np.nan, 5], [0, 0]],
-            [[np.inf, 5], [0, 0]],
-            [[15, 25], [np.nan, 50]],
-            [[10, 20], [30, 20]],
-        ],
-        class_id=[0, 1, 2, 3, 4],
-        detection_confidence=[0.1, 0.2, 0.3, 0.4, 0.5],
-    )
-    key_points["custom_data"] = ["zero", "nan", "inf", "point", "line"]
-
-    detections = key_points.as_detections()
-
-    assert np.array_equal(
-        detections.xyxy,
-        np.array([[15, 25, 15, 25], [10, 20, 30, 20]], dtype=np.float32),
-    )
-    assert np.array_equal(detections.class_id, np.array([3, 4]))
-    assert np.array_equal(detections.confidence, np.array([0.4, 0.5], dtype=np.float32))
-    assert np.array_equal(detections.data["custom_data"], np.array(["point", "line"]))
-
-
-def test_key_points_as_detections_with_data():
-    """Test the as_detections method preserves data."""
-    key_points = _create_key_points(
-        xy=[[[0, 1], [2, 3], [4, 5]]],
-        confidence=[[0.8, 0.9, 0.7]],
-        class_id=[0],
-    )
-    key_points["custom_data"] = ["value1"]
-    detections = key_points.as_detections()
-    assert "custom_data" in detections.data
-    assert np.array_equal(detections.data["custom_data"], np.array(["value1"]))
 
 
 @pytest.mark.parametrize(
@@ -1119,7 +1390,7 @@ def test_key_points_as_detections_with_data():
 def test_key_points_merge(
     key_points_list: list[KeyPoints],
     expected_result: KeyPoints | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     """Test KeyPoints.merge field merging, mismatches, and zero-keypoint cases."""
     with exception:
@@ -1127,7 +1398,27 @@ def test_key_points_merge(
         assert result == expected_result, f"Expected: {expected_result}, Got: {result}"
 
 
-def test_key_points_iteration():
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(np.__version__) < "1.24.0",
+    reason="NumPy < 1.24 converts ragged lists to object arrays",
+)
+def test_key_points_merge_mixed_assigned_data() -> None:
+    """Merge ragged and uniform assigned metadata without losing entries."""
+    ragged = KeyPoints(xy=np.zeros((2, 1, 2)))
+    uniform = KeyPoints(xy=np.zeros((2, 1, 2)))
+    ragged["tags"] = [[1], [2, 3]]
+    uniform["tags"] = [[4], [5]]
+
+    merged = KeyPoints.merge([ragged, uniform])
+
+    assert isinstance(merged.data["tags"], list)
+    np.testing.assert_array_equal(merged.data["tags"][0], [1])
+    np.testing.assert_array_equal(merged.data["tags"][1], [2, 3])
+    np.testing.assert_array_equal(merged.data["tags"][2], [4])
+    np.testing.assert_array_equal(merged.data["tags"][3], [5])
+
+
+def test_key_points_iteration() -> None:
     """Test the iteration over KeyPoints objects."""
     key_points = _create_key_points(
         xy=[[[0, 1], [2, 3]], [[4, 5], [6, 7]]],
@@ -1139,13 +1430,14 @@ def test_key_points_iteration():
     for i, (xy, kp_confidence, class_id, data) in enumerate(key_points):
         iterations += 1
         assert xy.shape == (2, 2)
+        assert kp_confidence is not None
         assert kp_confidence.shape == (2,)
         assert class_id in [0, 1]
         assert isinstance(data, dict)
     assert iterations == 2
 
 
-def test_key_points_iteration_no_confidence():
+def test_key_points_iteration_no_confidence() -> None:
     """Test the iteration over KeyPoints objects without confidence."""
     key_points_no_conf = _create_key_points(
         xy=[[[0, 1], [2, 3]]],
@@ -1154,33 +1446,6 @@ def test_key_points_iteration_no_confidence():
     )
     for xy, kp_confidence, class_id, data in key_points_no_conf:
         assert kp_confidence is None
-
-
-def test_key_points_merge_then_with_nms_deduplicates_overlapping_detections():
-    """Test merge-then-NMS removes duplicated overlapping skeletons."""
-    key_points_list = [
-        _create_key_points(
-            xy=[[[100, 100], [200, 200]], [[400, 400], [500, 500]]],
-            detection_confidence=[0.9, 0.6],
-            class_id=[0, 0],
-        ),
-        _create_key_points(
-            xy=[[[100, 100], [200, 200]], [[700, 700], [800, 800]]],
-            detection_confidence=[0.85, 0.7],
-            class_id=[0, 0],
-        ),
-    ]
-
-    merged = KeyPoints.merge(key_points_list)
-    result = merged.with_nms(threshold=0.5, class_agnostic=False)
-
-    assert len(merged) == 4
-    assert len(result) == 3
-    assert len(result) < len(merged)
-    np.testing.assert_allclose(
-        np.sort(result.detection_confidence),
-        np.array([0.6, 0.7, 0.9], dtype=np.float32),
-    )
 
 
 @pytest.mark.parametrize(
@@ -1224,13 +1489,15 @@ def test_key_points_merge_then_with_nms_deduplicates_overlapping_detections():
         ),
     ],
 )
-def test_key_points_equality(key_points1, key_points2, expected_equal):
+def test_key_points_equality(
+    key_points1: KeyPoints, key_points2: KeyPoints, expected_equal: bool
+) -> None:
     """Test the equality comparison for KeyPoints objects."""
     status = key_points1 == key_points2
     assert status is expected_equal
 
 
-def test_key_points_equality_with_data():
+def test_key_points_equality_with_data() -> None:
     """Test the equality comparison for KeyPoints objects with data."""
     key_points1 = _create_key_points(
         xy=[[[0, 1], [2, 3]]], confidence=[[0.8, 0.9]], class_id=[0]
@@ -1242,176 +1509,11 @@ def test_key_points_equality_with_data():
     assert key_points1 != key_points2
 
 
-@pytest.mark.parametrize(
-    ("inference_results", "expected_key_points"),
-    [
-        (
-            {
-                "predictions": [
-                    {
-                        "class_id": 1,
-                        "class": "person",
-                        "keypoints": [
-                            {"x": 100, "y": 150, "confidence": 0.9},
-                            {"x": 120, "y": 160, "confidence": 0.85},
-                        ],
-                    }
-                ]
-            },
-            _create_key_points(
-                xy=[[[100.0, 150.0], [120.0, 160.0]]],
-                confidence=[[0.9, 0.85]],
-                class_id=[1],
-                data={"class_name": np.array(["person"])},
-            ),
-        ),
-        ({"predictions": []}, KeyPoints.empty()),
-    ],
-)
-def test_from_inference_input(inference_results, expected_key_points):
-    """Test the from_inference method with valid input."""
-    key_points = KeyPoints.from_inference(inference_results)
-    assert key_points == expected_key_points
+class TestKeyPointsConstructor:
+    """Tests for the `KeyPoints()` constructor."""
 
-
-def test_from_inference_invalid_input():
-    """Test the from_inference method with invalid input."""
-    key_points = _create_key_points(
-        xy=[[[0, 1], [2, 3]]], confidence=[[0.8, 0.9]], class_id=[0]
-    )
-    with pytest.raises(
-        ValueError, match=r"from_inference\(\) operates on a single result at a time.*"
-    ):
-        KeyPoints.from_inference([key_points])
-
-
-@pytest.mark.parametrize(
-    ("yolo_nas_results", "expected_key_points"),
-    [
-        (
-            _FakeYoloNasKeyPointResults(
-                _FakeYoloNasKeyPoint(
-                    poses=[[[100.0, 150.0, 0.9], [120.0, 160.0, 0.85]]],
-                    labels=[1],
-                ),
-            ),
-            _create_key_points(
-                xy=[[[100.0, 150.0], [120.0, 160.0]]],
-                confidence=[[0.9, 0.85]],
-                class_id=[1],
-            ),
-        ),
-        (
-            _FakeYoloNasKeyPointResults(
-                _FakeYoloNasKeyPoint(
-                    poses=[],
-                ),
-            ),
-            KeyPoints.empty(),
-        ),
-    ],
-)
-def test_from_yolo_nas_input(yolo_nas_results, expected_key_points):
-    """Test the from_yolo_nas method with valid input."""
-    key_points = KeyPoints.from_yolo_nas(yolo_nas_results)
-    assert key_points == expected_key_points
-
-
-@pytest.mark.parametrize(
-    ("mediapipe_results", "resolution_wh", "expected_key_points"),
-    [
-        (
-            _FakeMediapipeResults(
-                pose_landmarks=_FakeMediapipePose(
-                    landmarks=[
-                        _FakeMediapipeLandmark(0.5, 0.75, 0.9),
-                        _FakeMediapipeLandmark(0.6, 0.8, 0.85),
-                    ]
-                )
-            ),
-            (200, 200),
-            _create_key_points(
-                xy=[[[100.0, 150.0], [120.0, 160.0]]],
-                confidence=[[0.9, 0.85]],
-                class_id=None,
-            ),
-        ),
-        (
-            _FakeMediapipeResults(
-                pose_landmarks=[
-                    [
-                        _FakeMediapipeLandmark(0.5, 0.75, 0.9),
-                        _FakeMediapipeLandmark(0.6, 0.8, 0.85),
-                    ]
-                ]
-            ),
-            (200, 200),
-            _create_key_points(
-                xy=[[[100.0, 150.0], [120.0, 160.0]]],
-                confidence=[[0.9, 0.85]],
-                class_id=None,
-            ),
-        ),
-    ],
-)
-def test_from_mediapipe_input(mediapipe_results, resolution_wh, expected_key_points):
-    """Test the from_mediapipe method with valid input."""
-    key_points = KeyPoints.from_mediapipe(
-        mediapipe_results, resolution_wh=resolution_wh
-    )
-    assert key_points == expected_key_points
-
-
-def test_from_mediapipe_unknown_result_type_raises() -> None:
-    """Unsupported Mediapipe result objects raise a descriptive ValueError."""
-    with pytest.raises(ValueError, match="Unsupported MediaPipe result"):
-        KeyPoints.from_mediapipe(object(), resolution_wh=(100, 100))
-
-
-class TestDeprecatedConfidenceConstructor:
-    """Tests for backward-compatible `confidence=` kwarg in KeyPoints()."""
-
-    def test_constructor_accepts_and_warns_on_deprecated_confidence_kwarg(self):
-        """Deprecated confidence= warns and maps value to keypoint_confidence."""
-        from supervision.utils.internal import SupervisionWarnings
-
-        xy = np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32)
-        confidence = np.array([[0.9, 0.8]], dtype=np.float32)
-
-        with pytest.warns(SupervisionWarnings, match="deprecated since"):
-            key_points = KeyPoints(xy=xy, confidence=confidence)
-
-        np.testing.assert_array_equal(key_points.keypoint_confidence, confidence)
-        assert key_points.xy is xy
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            pytest.param(
-                {"confidence": None, "keypoint_confidence": None},
-                id="confidence-first",
-            ),
-            pytest.param(
-                {"keypoint_confidence": None, "confidence": None},
-                id="keypoint-confidence-first",
-            ),
-        ],
-    )
-    def test_constructor_rejects_both_confidence_and_keypoint_confidence(
-        self, kwargs: dict
-    ):
-        """ValueError raised regardless of kwarg order when both are passed."""
-        xy = np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32)
-        confidence_arr = np.array([[0.9, 0.8]], dtype=np.float32)
-        actual_kwargs = {k: confidence_arr for k in kwargs}
-
-        with pytest.raises(ValueError, match="Cannot pass both"):
-            KeyPoints(xy=xy, **actual_kwargs)
-
-    def test_constructor_normal_keypoint_confidence_path(self):
+    def test_constructor_normal_keypoint_confidence_path(self) -> None:
         """Normal keypoint_confidence= path works and emits no deprecation warning."""
-        import warnings
-
         xy = np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32)
         kp_conf = np.array([[0.9, 0.8]], dtype=np.float32)
 
@@ -1422,391 +1524,854 @@ class TestDeprecatedConfidenceConstructor:
         np.testing.assert_array_equal(kp.keypoint_confidence, kp_conf)
         assert kp.data == {}
 
-    def test_constructor_confidence_none_does_not_warn(self):
-        """Explicit confidence=None is silently ignored — no warning emitted."""
-        import warnings
-
-        xy = np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32)
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            kp = KeyPoints(xy=xy, confidence=None)
-
-        assert kp.keypoint_confidence is None
-
-    def test_constructor_data_none_defaults_to_empty_dict(self):
+    def test_constructor_data_none_defaults_to_empty_dict(self) -> None:
         """Explicit data=None normalizes to empty dict, not None."""
         xy = np.array([[[1.0, 2.0]]], dtype=np.float32)
 
         assert KeyPoints(xy=xy).data == {}
         assert KeyPoints(xy=xy, data=None).data == {}
 
-    def test_keypoints_init_covers_all_dataclass_fields(self):
+    def test_keypoints_init_covers_all_dataclass_fields(self) -> None:
         """Custom __init__ must assign every dataclass field — guards against drift."""
-        import dataclasses
-        import inspect
-
         field_names = {f.name for f in dataclasses.fields(KeyPoints)}
-        init_params = set(inspect.signature(KeyPoints.__init__).parameters) - {
-            "self",
-            "confidence",
+        init_params = set(inspect.signature(KeyPoints.__init__).parameters) - {"self"}
+        # One distinct object per field: same-shaped pairs such as `visible` and
+        # `keypoint_confidence` would hide a swapped assignment under equality.
+        sentinels: dict[str, Any] = {
+            "xy": np.array([[[1.0, 2.0], [3.0, 4.0]]], dtype=np.float32),
+            "class_id": np.array([7]),
+            "keypoint_confidence": np.array([[0.25, 0.5]], dtype=np.float32),
+            "detection_confidence": np.array([0.75], dtype=np.float32),
+            "visible": np.array([[True, False]]),
+            "data": {"tag": np.array(["sentinel"])},
         }
+
+        key_points = KeyPoints(**sentinels)
+
         assert field_names == init_params, (
             f"Field/init drift: {field_names.symmetric_difference(init_params)}"
         )
+        assert set(sentinels) == field_names
+        mismatched = [
+            name
+            for name, value in sentinels.items()
+            if getattr(key_points, name) is not value
+        ]
+        assert mismatched == []
 
 
-@pytest.mark.parametrize(
-    ("key_points", "threshold", "class_agnostic", "expected_result"),
-    [
-        pytest.param(
-            KeyPoints.empty(),
-            0.5,
-            True,
-            KeyPoints.empty(),
-            id="empty",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[[[10, 20], [30, 40]]],
-                detection_confidence=[0.9],
-                class_id=[0],
+class TestCovarianceSelection:
+    """Keep each joint's uncertainty attached to its selected coordinates."""
+
+    @pytest.mark.parametrize(
+        ("keypoint_count", "index", "rows"),
+        [
+            pytest.param(3, [1], [1], id="object-selection"),
+            pytest.param(2, (slice(None), [1, 0]), [0, 1], id="joint-permutation"),
+            pytest.param(
+                3,
+                np.array([[True, False, True], [False, True, True]]),
+                [0, 1],
+                id="per-row-mask",
             ),
-            0.5,
-            False,
-            _create_key_points(
-                xy=[[[10, 20], [30, 40]]],
-                detection_confidence=[0.9],
-                class_id=[0],
+        ],
+    )
+    def test_preserves_per_object_covariance(
+        self, keypoint_count: int, index: Any, rows: list[int]
+    ) -> None:
+        """Per-object covariance remains independent of joint selection."""
+        covariance = np.arange(8, dtype=np.float32).reshape(2, 2, 2)
+        key_points = KeyPoints(
+            xy=np.zeros((2, keypoint_count, 2)),
+            data={KEYPOINT_COVARIANCE_DATA_FIELD: covariance},
+        )
+
+        selected = key_points.select(index)
+
+        np.testing.assert_array_equal(
+            selected.data[KEYPOINT_COVARIANCE_DATA_FIELD], covariance[rows]
+        )
+
+    def test_preserves_ragged_per_object_covariance_list(self) -> None:
+        """Ragged per-object list values remain valid metadata."""
+        covariance = [[1, 2], [3]]
+        key_points = KeyPoints(
+            xy=np.zeros((2, 3, 2)), data={KEYPOINT_COVARIANCE_DATA_FIELD: covariance}
+        )
+
+        selected = key_points.select([1])
+
+        assert selected.data[KEYPOINT_COVARIANCE_DATA_FIELD] == [[3]]
+
+    @pytest.mark.parametrize(
+        ("index", "rows", "joints"),
+        [
+            pytest.param((slice(None), [2, 0]), [0, 1], [[2, 0], [2, 0]], id="subset"),
+            pytest.param(
+                (slice(None), [2, 1, 0]),
+                [0, 1],
+                [[2, 1, 0], [2, 1, 0]],
+                id="permutation",
             ),
-            id="single-skeleton",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[10, 10], [20, 20]],
-                    [[500, 500], [600, 600]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
+            pytest.param((1, 2), [1], [[2]], id="scalar"),
+            pytest.param(
+                ([1, 0], np.array(1)), [1, 0], [[1], [1]], id="scalar-array-joint"
             ),
-            0.5,
-            False,
-            _create_key_points(
-                xy=[
-                    [[10, 10], [20, 20]],
-                    [[500, 500], [600, 600]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
+            pytest.param((slice(None), []), [0, 1], [[], []], id="empty-joints"),
+            pytest.param(
+                np.array([[True, False, True], [False, True, True]]),
+                [0, 1],
+                [[0, 2], [1, 2]],
+                id="per-row-mask",
             ),
-            id="two-non-overlapping",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[150, 150], [250, 250]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            0.9,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[150, 150], [250, 250]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            id="two-overlapping-below-threshold",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[[[100, 100], [200, 200]]],
-                detection_confidence=[0.9],
-                class_id=[0],
-            ),
-            id="two-overlapping-above-threshold",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                    [[500, 500], [600, 600]],
-                ],
-                detection_confidence=[0.9, 0.7, 0.8],
-                class_id=[0, 0, 0],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[500, 500], [600, 600]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
-            ),
-            id="three-skeletons-two-overlap",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 1],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 1],
-            ),
-            id="class-aware-different-classes-kept",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 1],
-            ),
-            0.3,
-            True,
-            _create_key_points(
-                xy=[[[100, 100], [200, 200]]],
-                detection_confidence=[0.9],
-                class_id=[0],
-            ),
-            id="class-agnostic-suppresses-across-classes",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[0, 0], [100, 100], [200, 200]],
-                    [[0, 0], [110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[[[0, 0], [100, 100], [200, 200]]],
-                detection_confidence=[0.9],
-                class_id=[0],
-            ),
-            id="zero-keypoints-excluded-from-bbox",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200], [0, 0], [0, 0]],
-                    [[0, 0], [0, 0], [110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 1],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200], [0, 0], [0, 0]],
-                    [[0, 0], [0, 0], [110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 1],
-            ),
-            id="multi-skeleton-schema-class-aware",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200], [0, 0], [0, 0]],
-                    [[0, 0], [0, 0], [110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 1],
-            ),
-            0.3,
-            True,
-            _create_key_points(
-                xy=[[[100, 100], [200, 200], [0, 0], [0, 0]]],
-                detection_confidence=[0.9],
-                class_id=[0],
-            ),
-            id="multi-skeleton-schema-class-agnostic",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[0, 0], [0, 0]],
-                    [[100, 100], [200, 200]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
-            ),
-            0.5,
-            False,
-            _create_key_points(
-                xy=[
-                    [[0, 0], [0, 0]],
-                    [[100, 100], [200, 200]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
-            ),
-            id="all-zero-skeleton-passes-through",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-                visible=[[True, False], [False, True]],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-                visible=[[True, False], [False, True]],
-            ),
-            id="visible-mask-excludes-keypoints-from-bbox",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [0, 0]],
-                    [[300, 300], [0, 0]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
-            ),
-            0.3,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [0, 0]],
-                    [[300, 300], [0, 0]],
-                ],
-                detection_confidence=[0.9, 0.8],
-                class_id=[0, 0],
-            ),
-            id="single-valid-keypoint-zero-area-bbox",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            0.0,
-            False,
-            _create_key_points(
-                xy=[[[100, 100], [200, 200]]],
-                detection_confidence=[0.9],
-                class_id=[0],
-            ),
-            id="threshold-zero-suppresses-any-overlap",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            1.0,
-            False,
-            _create_key_points(
-                xy=[
-                    [[100, 100], [200, 200]],
-                    [[110, 110], [210, 210]],
-                ],
-                detection_confidence=[0.9, 0.7],
-                class_id=[0, 0],
-            ),
-            id="threshold-one-keeps-all",
-        ),
-    ],
-)
-def test_with_nms(key_points, threshold, class_agnostic, expected_result):
-    """NMS filters overlapping keypoint skeletons."""
-    result = key_points.with_nms(threshold=threshold, class_agnostic=class_agnostic)
-    assert result == expected_result
+        ],
+    )
+    def test_keeps_covariance_aligned(
+        self, index: Any, rows: list[int], joints: list[list[int]]
+    ) -> None:
+        """Joint selection retains matching covariance matrices."""
+        xy = np.arange(12, dtype=np.float32).reshape(2, 3, 2)
+        covariance = np.arange(24, dtype=np.float32).reshape(2, 3, 2, 2)
+        boxes = np.arange(8, dtype=np.float32).reshape(2, 4)
+        key_points = KeyPoints(
+            xy=xy, data={KEYPOINT_COVARIANCE_DATA_FIELD: covariance, "xyxy": boxes}
+        )
+
+        selected = key_points.select(index)
+
+        row_index = np.array(rows)[:, None]
+        joint_index = np.array(joints, dtype=int)
+        np.testing.assert_array_equal(selected.xy, xy[row_index, joint_index])
+        np.testing.assert_array_equal(
+            selected.data[KEYPOINT_COVARIANCE_DATA_FIELD],
+            covariance[row_index, joint_index],
+        )
+        np.testing.assert_array_equal(selected.data["xyxy"], boxes[rows])
+        np.testing.assert_array_equal(
+            key_points.data[KEYPOINT_COVARIANCE_DATA_FIELD], covariance
+        )
 
 
-@pytest.mark.parametrize(
-    ("key_points", "threshold", "class_agnostic", "match"),
-    [
-        pytest.param(
-            _create_key_points(
-                xy=[[[10, 20], [30, 40]]],
-                class_id=[0],
+class TestKeyPointsRemovedConfidence:
+    """The `confidence` name removed in `0.32.0` cannot be silently re-created."""
+
+    @staticmethod
+    def _key_points() -> KeyPoints:
+        """Build one two-keypoint skeleton with keypoint confidence of `0.9`."""
+        return KeyPoints(
+            xy=np.zeros((1, 2, 2), dtype=np.float32),
+            keypoint_confidence=np.full((1, 2), 0.9, dtype=np.float32),
+        )
+
+    def test_assignment_raises_migration_error(self) -> None:
+        """Assigning `confidence` fails, pointing at `keypoint_confidence`."""
+        key_points = self._key_points()
+
+        with pytest.raises(AttributeError, match="keypoint_confidence"):
+            key_points.confidence = np.full((1, 2), 0.1, dtype=np.float32)
+
+        assert key_points.keypoint_confidence is not None
+        np.testing.assert_allclose(key_points.keypoint_confidence, 0.9)
+        assert "confidence" not in vars(key_points)
+
+    def test_read_stays_missing_attribute(self) -> None:
+        """Reading `confidence` still reports a missing attribute."""
+        key_points = self._key_points()
+
+        has_confidence = hasattr(key_points, "confidence")
+
+        assert has_confidence is False
+
+    def test_keypoint_confidence_stays_assignable(self) -> None:
+        """The guard leaves assignment of the replacement field untouched."""
+        key_points = self._key_points()
+        updated = np.full((1, 2), 0.1, dtype=np.float32)
+
+        key_points.keypoint_confidence = updated
+
+        assert key_points.keypoint_confidence is updated
+
+
+def _partial_key_points() -> KeyPoints:
+    """Build two 3-joint skeletons, the first one missing its middle joint."""
+    xy = np.array(
+        [[[10, 20], [0, 0], [30, 40]], [[1, 2], [3, 4], [5, 6]]], dtype=np.float32
+    )
+    return KeyPoints(
+        xy=xy,
+        keypoint_confidence=np.array([[0.9, 0.0, 0.7], [0.6, 0.5, 0.4]], np.float32),
+        detection_confidence=np.array([0.8, 0.3], np.float32),
+        class_id=np.array([0, 0]),
+        visible=np.array([[True, False, False], [True, True, True]]),
+        data={"class_name": np.array(["a", "b"])},
+    )
+
+
+def _packed_detections(**data: Any) -> Detections:
+    """Build one detection with two packed key points, overridden by `data`."""
+    fields: dict[str, np.ndarray | list[Any]] = {
+        "keypoints_xy": np.array([[[10, 20], [30, 40]]], dtype=np.float32),
+        "keypoints_class_name": np.array([["tip", "tail"]], dtype=object),
+        "keypoints_class_id": np.array([[0, 2]]),
+    }
+    fields.update(data)
+    return Detections(xyxy=np.array([[0, 0, 50, 50]], np.float32), data=fields)
+
+
+class _TaggedState(list[object]):
+    """Keep an instance tag alongside per-object metadata."""
+
+    tag: str
+
+
+class _UncopyableState(list[object]):
+    """Model a metadata list that rejects Python's copy protocol."""
+
+    def __copy__(self) -> None:
+        """Reject a shallow copy through the copy module."""
+        raise AttributeError("Cannot copy state")
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> None:
+        """Reject attempts to duplicate the item."""
+        raise RuntimeError("Cannot copy state")
+
+
+class TestKeyPointsFromDetections:
+    """Tests for the conversion from detections and its round trip.
+
+    Covers :meth:`~supervision.key_points.core.KeyPoints.from_detections`.
+    """
+
+    def test_round_trip_restores_skeleton_slots(self) -> None:
+        """Joints return to their own columns after being packed."""
+        source = _partial_key_points()
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        np.testing.assert_array_equal(result.xy, source.xy)
+        np.testing.assert_array_equal(
+            result.keypoint_confidence, source.keypoint_confidence
+        )
+        np.testing.assert_array_equal(result.visible, source.visible)
+        np.testing.assert_array_equal(
+            result.detection_confidence, source.detection_confidence
+        )
+        np.testing.assert_array_equal(result.class_id, source.class_id)
+        np.testing.assert_array_equal(
+            result.data["class_name"], source.data["class_name"]
+        )
+
+    def test_round_trip_adds_box_names_and_default_scores(self) -> None:
+        """Values the source lacks come back filled in, and depth is dropped."""
+        source = KeyPoints(
+            xy=np.array([[[10, 20, 5], [0, 0, 5], [30, 40, 5]]], dtype=np.float32)
+        )
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        np.testing.assert_array_equal(result.xy, [[[10, 20], [0, 0], [30, 40]]])
+        np.testing.assert_array_equal(result.keypoint_confidence, [[1.0, 0.0, 1.0]])
+        np.testing.assert_array_equal(result.data["xyxy"], [[10, 20, 30, 40]])
+        np.testing.assert_array_equal(
+            result.data["keypoints_class_name"], [["0", "", "2"]]
+        )
+        assert result.visible is None
+
+    @pytest.mark.parametrize(
+        ("empty_name", "name"),
+        [
+            pytest.param(b"", b"tip", id="bytes"),
+            pytest.param(b"", b"\xc3\xa9", id="non-ascii-bytes"),
+            pytest.param("", "tip", id="text"),
+        ],
+    )
+    def test_present_joint_with_empty_name_keeps_coordinates(
+        self, empty_name: str | bytes, name: str | bytes
+    ) -> None:
+        """A present joint gets its slot name so it cannot be mistaken for padding."""
+        source = KeyPoints(
+            xy=np.array([[[0, 0], [30, 40], [10, 20]]], np.float32),
+            data={"keypoints_class_name": np.array([[empty_name, empty_name, name]])},
+        )
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        np.testing.assert_array_equal(result.xy, source.xy)
+        np.testing.assert_array_equal(
+            result.data["keypoints_class_name"], np.array([["", "1", name]], object)
+        )
+
+    def test_round_trip_fills_detection_confidence_with_mean(self) -> None:
+        """A missing box score becomes the mean key point score."""
+        source = KeyPoints(
+            xy=np.ones((1, 2, 2), dtype=np.float32),
+            keypoint_confidence=np.array([[0.2, 0.6]], np.float32),
+        )
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        assert result.detection_confidence == pytest.approx(0.4)
+
+    @pytest.mark.parametrize("id_dtype", [np.int64, np.uint8])
+    def test_packed_layout_matches_from_inference(self, id_dtype: type) -> None:
+        """Places joints in the slots
+        :meth:`~supervision.key_points.core.KeyPoints.from_inference` does."""
+        inference_result = {
+            "image": {"width": 100, "height": 100},
+            "predictions": [
+                {
+                    "x": 20,
+                    "y": 30,
+                    "width": 20,
+                    "height": 20,
+                    "class": "person",
+                    "class_id": 0,
+                    "confidence": 0.9,
+                    "keypoints": [
+                        {
+                            "x": 10,
+                            "y": 20,
+                            "class_id": 0,
+                            "class": "nose",
+                            "confidence": 0.8,
+                        },
+                        {
+                            "x": 30,
+                            "y": 40,
+                            "class_id": 2,
+                            "class": "right_eye",
+                            "confidence": 0.7,
+                        },
+                    ],
+                }
+            ],
+        }
+
+        detections = _packed_detections(
+            keypoints_class_id=np.array([[0, 2]], dtype=id_dtype)
+        )
+
+        result = KeyPoints.from_detections(detections)
+
+        np.testing.assert_array_equal(
+            result.xy, KeyPoints.from_inference(inference_result).xy
+        )
+
+    @pytest.mark.parametrize(
+        ("names", "width"),
+        [
+            pytest.param(["nose", "right_eye"], 17, id="coco-names-at-coco-ids"),
+            pytest.param(["right_eye", "nose"], 3, id="coco-names-out-of-order"),
+            pytest.param(["nose", "tail"], 3, id="one-custom-name"),
+        ],
+    )
+    def test_only_coco_poses_are_widened(self, names: list[str], width: int) -> None:
+        """A partial COCO pose gets 17 columns, other skeletons keep theirs."""
+        detections = _packed_detections(
+            keypoints_class_name=np.array([names], dtype=object)
+        )
+
+        result = KeyPoints.from_detections(detections)
+
+        assert result.xy.shape == (1, width, 2)
+
+    @pytest.mark.parametrize(
+        "empty_name", [pytest.param("", id="text"), pytest.param(b"", id="bytes")]
+    )
+    def test_padding_is_recognised_by_name_not_position(
+        self, empty_name: str | bytes
+    ) -> None:
+        """Empty text and byte names mark padding even at nonzero coordinates."""
+        detections = _packed_detections(
+            keypoints_xy=np.array([[[10, 20], [7, 7]]], np.float32),
+            keypoints_class_name=np.array([["tip", empty_name]], dtype=object),
+            keypoints_class_id=np.array([[0, 0]]),
+        )
+
+        result = KeyPoints.from_detections(detections)
+
+        np.testing.assert_array_equal(result.xy, [[[10, 20], [0, 0]]])
+
+    def test_without_class_ids_columns_stay(self) -> None:
+        """Data holding only coordinates keeps each joint in its column."""
+        detections = Detections(
+            xyxy=np.zeros((1, 4), np.float32),
+            data={"keypoints_xy": np.array([[[0, 0], [3, 4]]])},
+        )
+
+        result = KeyPoints.from_detections(detections)
+
+        np.testing.assert_array_equal(result.xy, [[[0, 0], [3, 4]]])
+        assert result.keypoint_confidence is None
+        assert result.visible is None
+
+    def test_empty_detections_need_no_keys(self) -> None:
+        """A frame without detections converts to empty key points."""
+        result = KeyPoints.from_detections(Detections.empty())
+
+        assert result.is_empty()
+
+    @pytest.mark.parametrize("width", [0, 3])
+    def test_empty_frame_keeps_skeleton_width(self, width: int) -> None:
+        """A converted frame without objects keeps its key point count."""
+        source = KeyPoints(xy=np.zeros((0, width, 2), np.float32))
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        assert result.xy.shape == (0, width, 2)
+
+    def test_tiny_coordinates_are_not_read_as_missing(self) -> None:
+        """A double precision coordinate survives both directions unchanged."""
+        source = KeyPoints(xy=np.full((1, 1, 2), 1e-50))  # zero as float32
+
+        detections = Detections.from_key_points(source)
+        result = KeyPoints.from_detections(detections)
+
+        np.testing.assert_array_equal(detections.data["keypoints_xy"], source.xy)
+        np.testing.assert_array_equal(result.xy, source.xy)
+
+    def test_large_integer_coordinates_are_not_rounded(self) -> None:
+        """An integer up to `2**53` survives both directions unchanged."""
+        value = 2**25 + 1  # float32 would round it to 2**25
+        source = KeyPoints(xy=np.array([[[value, 2]]], dtype=np.int64))
+
+        detections = Detections.from_key_points(source)
+        result = KeyPoints.from_detections(detections)
+
+        # `.item()` returns a Python float, so a float32 value cannot equal `value`.
+        assert np.asarray(detections.data["keypoints_xy"])[0, 0, 0].item() == value
+        assert result.xy[0, 0, 0].item() == value
+
+    def test_aligned_selection_with_scalar_row_keeps_names(self) -> None:
+        """A NumPy integer row selects names like a Python integer row."""
+        key_points = KeyPoints.from_detections(_packed_detections())
+
+        by_numpy = key_points.select((np.int64(0), 2))
+        by_python = key_points.select((0, 2))
+
+        np.testing.assert_array_equal(by_numpy.data["keypoints_class_name"], [["tail"]])
+        np.testing.assert_array_equal(
+            by_numpy.data["keypoints_class_name"],
+            by_python.data["keypoints_class_name"],
+        )
+
+    @pytest.mark.parametrize(
+        "container",
+        [
+            pytest.param(list, id="lock"),
+            pytest.param(_UncopyableState, id="runtime-error"),
+        ],
+    )
+    def test_uncopyable_data_survives_conversion(
+        self, container: type[list[object]]
+    ) -> None:
+        """Uncopyable items stay shared inside independent metadata lists."""
+        state = container([threading.Lock()])
+        source = KeyPoints(
+            xy=np.array([[[10, 20], [30, 40]]], np.float32), data={"state": state}
+        )
+
+        detections = Detections.from_key_points(source)
+        result = KeyPoints.from_detections(detections)
+
+        assert detections.data["state"] is not source.data["state"]
+        assert result.data["state"] is not detections.data["state"]
+        assert detections.data["state"][0] is state[0]
+        assert result.data["state"][0] is state[0]
+
+    def test_uncopyable_item_preserves_list_subclass_and_tag(self) -> None:
+        """Both conversions copy tagged lists while sharing their lock."""
+        state = _TaggedState([threading.Lock()])
+        state.tag = "camera"
+        source = KeyPoints(xy=np.array([[[10, 20]]], np.float32), data={"state": state})
+
+        detections = Detections.from_key_points(source)
+        result = KeyPoints.from_detections(detections)
+
+        packed = detections.data["state"]
+        restored = result.data["state"]
+        assert isinstance(packed, _TaggedState)
+        assert isinstance(restored, _TaggedState)
+        assert packed is not state
+        assert restored is not packed
+        assert packed.tag == restored.tag == state.tag
+        assert packed[0] is restored[0] is state[0]
+
+    def test_converted_key_points_give_boxes_of_present_joints(self) -> None:
+        """Recompute bounds from surviving joints even when a wider box is stored."""
+        source = KeyPoints(
+            xy=np.array([[[10, 20], [0, 0], [30, 40]]], np.float32),
+            data={"xyxy": np.array([[1, 2, 50, 60]], np.float32)},
+        )
+        restored = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        result = restored.as_detections()
+
+        np.testing.assert_array_equal(restored.data["xyxy"], [[1, 2, 50, 60]])
+        np.testing.assert_array_equal(result.xyxy, [[10, 20, 30, 40]])
+
+    @pytest.mark.parametrize(
+        ("data", "message"),
+        [
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, 1 + 5j]])},
+                "whole numbers",
+                id="complex-id",
             ),
-            0.5,
-            False,
-            "detection_confidence",
-            id="no-detection-confidence",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[[[10, 20], [30, 40]]],
-                detection_confidence=[0.9],
+            pytest.param(
+                {"keypoints_class_id": np.array([["0", "1.00000000000000001"]])},
+                "whole numbers",
+                id="text-id",
             ),
-            0.5,
-            False,
-            "class_id",
-            id="no-class-id-class-aware",
-        ),
-        pytest.param(
-            _create_key_points(
-                xy=[[[10, 20], [30, 40]]],
-                class_id=[0],
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, 1]], dtype="datetime64[D]")},
+                "whole numbers",
+                id="datetime-id",
             ),
-            0.5,
-            True,
-            "detection_confidence",
-            id="no-detection-confidence-class-agnostic",
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, None]], dtype=object)},
+                "whole numbers",
+                id="none-object-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": [[True, 2]]},
+                "whole numbers",
+                id="mixed-bool-int-list",
+            ),
+            pytest.param(
+                {
+                    "keypoints_class_id": np.array([[0, np.False_]], dtype=object),
+                    "keypoints_class_name": [["tip", ""]],
+                },
+                "whole numbers",
+                id="bool-in-padding",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[np.array(False), 2]], dtype=object)},
+                "whole numbers",
+                id="0d-bool-with-integer",
+            ),
+            pytest.param(
+                {
+                    "keypoints_class_id": np.array(
+                        [[0, np.array(False)]], dtype=object
+                    ),
+                    "keypoints_class_name": [["tip", ""]],
+                },
+                "whole numbers",
+                id="0d-bool-in-padding",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[False, True]])},
+                "whole numbers",
+                id="boolean-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[False, True]], dtype=object)},
+                "whole numbers",
+                id="boolean-object-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[False, 2]], dtype=object)},
+                "whole numbers",
+                id="boolean-and-integer-object-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[2, np.True_]], dtype=object)},
+                "whole numbers",
+                id="numpy-boolean-and-integer-object-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, np.inf]])},
+                "whole numbers",
+                id="infinite-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, 10**400]], dtype=object)},
+                "whole numbers",
+                id="huge-object-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, Decimal("1.5")]], dtype=object)},
+                "whole numbers",
+                id="decimal-object-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, -1]])},
+                "must not be < 0",
+                id="negative-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[2, 2]])},
+                "repeats an id",
+                id="repeated-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, 5000]])},
+                "limit of 1024",
+                id="oversize-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, 1.7]])},
+                "whole numbers",
+                id="fractional-id",
+            ),
+            pytest.param(
+                {
+                    "keypoints_class_id": np.array(
+                        [[0, 1 + np.finfo(np.longdouble).eps]], dtype=np.longdouble
+                    )
+                },
+                "whole numbers",
+                id="fractional-long-double-id",
+            ),
+            pytest.param(
+                {"keypoints_class_id": np.array([[0, np.nan]])},
+                "whole numbers",
+                id="nan-id",
+            ),
+            pytest.param(
+                {"keypoints_confidence": np.zeros((1, 3))},
+                "keypoints_confidence",
+                id="confidence-shape",
+            ),
+            pytest.param(
+                {"keypoints_xy": np.zeros((1, 2))},
+                "keypoints_xy",
+                id="xy-shape",
+            ),
+        ],
+    )
+    def test_invalid_data_raises(self, data: dict[str, Any], message: str) -> None:
+        """Entries that cannot describe a skeleton are rejected."""
+        detections = _packed_detections(**data)
+
+        with pytest.raises(ValueError, match=message):
+            KeyPoints.from_detections(detections)
+
+    def test_missing_coordinates_raise(self) -> None:
+        """Detections without key points name the missing entry."""
+        detections = Detections(xyxy=np.zeros((1, 4), np.float32))
+
+        with pytest.raises(ValueError, match="keypoints_xy"):
+            KeyPoints.from_detections(detections)
+
+    def test_aligned_arrays_follow_their_joints(self) -> None:
+        """Visibility flags and covariance are packed and restored with `xy`."""
+        visibility = np.array([[2.0, 0.0, 1.0]], np.float32)
+        covariance = np.arange(1, 13, dtype=np.float32).reshape(1, 3, 2, 2)
+        source = KeyPoints(
+            xy=np.array([[[10, 20], [0, 0], [30, 40]]], np.float32),
+            data={"keypoint_visibility": visibility, "covariance": covariance},
+        )
+
+        detections = Detections.from_key_points(source)
+        result = KeyPoints.from_detections(detections)
+
+        np.testing.assert_array_equal(
+            detections.data["keypoint_visibility"], [[2.0, 1.0, 0.0]]
+        )
+        expected_packed = covariance[:, [0, 2, 1]].copy()
+        expected_packed[0, 2] = 0.0  # the padding slot is zeroed
+        np.testing.assert_array_equal(detections.data["covariance"], expected_packed)
+        np.testing.assert_array_equal(result.data["keypoint_visibility"], visibility)
+        expected_covariance = covariance.copy()
+        expected_covariance[0, 1] = 0.0
+        np.testing.assert_array_equal(result.data["covariance"], expected_covariance)
+
+    def test_coco_named_prefix_comes_back_with_all_slots(self) -> None:
+        """Stored COCO names widen a short skeleton to 17 columns."""
+        source = KeyPoints(
+            xy=np.array([[[10, 20], [30, 40]]], np.float32),
+            data={"keypoints_class_name": np.array([["nose", "left_eye"]])},
+        )
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        expected_xy = np.zeros((1, 17, 2), np.float32)
+        expected_xy[0, :2] = source.xy[0]
+        expected_names = np.full((1, 17), "", dtype=object)
+        expected_names[0, :2] = ["nose", "left_eye"]
+        np.testing.assert_array_equal(result.xy, expected_xy)
+        np.testing.assert_array_equal(
+            result.data["keypoints_class_name"], expected_names
+        )
+
+    def test_wide_skeleton_round_trips(self) -> None:
+        """A skeleton wider than the id limit reads back what was written."""
+        xy = np.arange(1, 2201, dtype=np.float32).reshape(1, 1100, 2)
+        source = KeyPoints(xy=xy)
+
+        result = KeyPoints.from_detections(Detections.from_key_points(source))
+
+        np.testing.assert_array_equal(result.xy, source.xy)
+
+    def test_per_object_names_survive_joint_selection(self) -> None:
+        """A names entry without a joint axis is left as it is."""
+        key_points = KeyPoints(
+            xy=np.ones((2, 3, 2), np.float32),
+            data={"keypoints_class_name": np.array(["a", "b"])},
+        )
+
+        result = key_points.select((slice(None), [2]))
+
+        np.testing.assert_array_equal(result.data["keypoints_class_name"], ["a", "b"])
+
+    @pytest.mark.parametrize(
+        ("index", "expected"),
+        [
+            pytest.param((slice(None), [2]), [["tail"]], id="column-list"),
+            pytest.param(np.array([[True, False, True]]), [["tip", "tail"]], id="mask"),
+        ],
+    )
+    def test_joint_selection_keeps_names_aligned(
+        self, index: Any, expected: list[list[str]]
+    ) -> None:
+        """Selecting key points selects the matching names."""
+        key_points = KeyPoints.from_detections(_packed_detections())
+
+        result = key_points.select(index)
+
+        np.testing.assert_array_equal(result.data["keypoints_class_name"], expected)
+
+
+#: Object and key point counts the round trips run on, including no objects.
+_ROUND_TRIP_SHAPES = [
+    pytest.param(0, 3, id="no-objects"),
+    pytest.param(1, 1, id="one-object-one-joint"),
+    pytest.param(4, 5, id="several-objects"),
+    pytest.param(3, 17, id="coco-width"),
+    pytest.param(2, 40, id="wide-skeleton"),
+]
+
+
+def _random_boxes(rng: np.random.Generator, count: int) -> np.ndarray:
+    """Draw `count` valid float32 boxes."""
+    corner = rng.uniform(0, 50, size=(count, 2))
+    size = rng.uniform(1, 50, size=(count, 2))
+    return np.concatenate([corner, corner + size], axis=1).astype(np.float32)
+
+
+def _random_key_points(seed: int, count: int, width: int) -> KeyPoints:
+    """Draw key points that carry every value the conversion writes back.
+
+    Missing joints are `[0, 0]` with zero score, `False` visibility and an empty name,
+    so a trip through `Detections` has nothing to fill in or to drop.
+    """
+    rng = np.random.default_rng(seed)
+    present = rng.random((count, width)) < 0.6
+    xy = np.where(present[..., np.newaxis], rng.uniform(1, 100, (count, width, 2)), 0)
+    scores = np.where(present, rng.uniform(0.1, 1, (count, width)), 0)
+    joint_names = np.array([f"joint_{j}" for j in range(width)], dtype=object)
+    names = np.where(present, joint_names[np.newaxis, :], "").astype(object)
+    with_visible = seed % 2 == 1
+    with_class_id = seed // 2 % 2 == 1
+    return KeyPoints(
+        xy=xy.astype(np.float32),
+        class_id=rng.integers(0, 5, size=count) if with_class_id else None,
+        keypoint_confidence=scores.astype(np.float32),
+        detection_confidence=rng.uniform(0.1, 1, count).astype(np.float32),
+        visible=present & (rng.random((count, width)) < 0.8) if with_visible else None,
+        data={
+            "xyxy": _random_boxes(rng, count),
+            "keypoints_class_name": names,
+            "class_name": np.array([f"object_{i}" for i in range(count)], dtype=object),
+        },
+    )
+
+
+def _random_detections(seed: int, count: int, width: int) -> Detections:
+    """Draw detections in the packed layout, which `KeyPoints` keeps as it is.
+
+    Each row leads with its joints in skeleton order, its ids are the skeleton slots,
+    and its padding has zeros and the name `""`.
+    """
+    rng = np.random.default_rng(seed)
+    joints = rng.integers(0, width + 1, size=count)
+    valid = np.arange(width) < joints[:, np.newaxis]
+    slots = np.zeros((count, width), dtype=int)
+    for row in range(count):
+        chosen = rng.choice(width, size=joints[row], replace=False)
+        slots[row, : joints[row]] = np.sort(chosen)
+    names = np.array([f"joint_{j}" for j in range(width)], dtype=object)[slots]
+    data: dict[str, Any] = {
+        "keypoints_xy": np.where(
+            valid[..., np.newaxis], rng.uniform(1, 100, (count, width, 2)), 0
+        ).astype(np.float32),
+        "keypoints_confidence": np.where(
+            valid, rng.uniform(0.1, 1, (count, width)), 0
+        ).astype(np.float32),
+        "keypoints_class_id": slots,
+        "keypoints_class_name": np.where(valid, names, "").astype(object),
+        "class_name": np.array([f"object_{i}" for i in range(count)], dtype=object),
+    }
+    if seed % 2 == 1:
+        data["keypoints_visible"] = valid & (rng.random((count, width)) < 0.8)
+    return Detections(
+        xyxy=_random_boxes(rng, count),
+        confidence=rng.uniform(0.1, 1, count).astype(np.float32),
+        class_id=rng.integers(0, 5, size=count),
+        data=data,
+    )
+
+
+def _random_loose_key_points(seed: int, count: int, width: int) -> KeyPoints:
+    """Draw key points the conversion has to complete: depth, stray scores, no names."""
+    rng = np.random.default_rng(seed)
+    present = rng.random((count, width)) < 0.6
+    xy = np.where(present[..., np.newaxis], rng.uniform(1, 100, (count, width, 3)), 0)
+    return KeyPoints(
+        xy=xy.astype(np.float32),
+        keypoint_confidence=(
+            rng.uniform(0, 1, (count, width)).astype(np.float32) if seed % 2 else None
         ),
-    ],
-)
-def test_with_nms_raises(key_points, threshold, class_agnostic, match):
-    """NMS raises when required fields are missing."""
-    with pytest.raises(ValueError, match=match):
-        key_points.with_nms(threshold=threshold, class_agnostic=class_agnostic)
+        visible=rng.random((count, width)) < 0.8 if seed // 2 % 2 else None,
+    )
+
+
+class TestKeyPointsDetectionsRoundTrip:
+    """Round trips between `KeyPoints` and `Detections` on random inputs."""
+
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize(("count", "width"), _ROUND_TRIP_SHAPES)
+    def test_key_points_survive_a_trip_through_detections(
+        self, seed: int, count: int, width: int
+    ) -> None:
+        """Key points that hold every converted value come back equal."""
+        key_points = _random_key_points(seed, count, width)
+
+        result = KeyPoints.from_detections(Detections.from_key_points(key_points))
+
+        assert result == key_points
+
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize(("count", "width"), _ROUND_TRIP_SHAPES)
+    def test_detections_survive_a_trip_through_key_points(
+        self, seed: int, count: int, width: int
+    ) -> None:
+        """Packed detections come back equal."""
+        detections = _random_detections(seed, count, width)
+
+        result = Detections.from_key_points(KeyPoints.from_detections(detections))
+
+        assert result == detections
+
+    @pytest.mark.parametrize("seed", range(4))
+    @pytest.mark.parametrize(("count", "width"), _ROUND_TRIP_SHAPES)
+    def test_incomplete_key_points_settle_after_two_trips(
+        self, seed: int, count: int, width: int
+    ) -> None:
+        """Filled-in and dropped values stop changing once converted twice.
+
+        A first trip writes default key point scores that a second trip turns into a box
+        confidence, so the first two results can differ.
+        """
+        loose = _random_loose_key_points(seed, count, width)
+        first = Detections.from_key_points(loose)
+        second = Detections.from_key_points(KeyPoints.from_detections(first))
+
+        key_points = KeyPoints.from_detections(second)
+        result = Detections.from_key_points(key_points)
+
+        assert result == second
+        assert KeyPoints.from_detections(result) == key_points

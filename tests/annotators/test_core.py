@@ -1,21 +1,19 @@
-"""
-Tests for supervision/annotators/core.py
-"""
+"""Tests for supervision/annotators/core.py."""
 
-import warnings
-from collections.abc import Iterator
-from typing import Any, cast
+from collections.abc import Callable, Iterator
+from fractions import Fraction
+from functools import partial
+from typing import Any, NoReturn, cast
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import numpy.typing as npt
 import pytest
-from PIL import Image
 
-import supervision.annotators.core as annotators_core
 from supervision import _cv2 as cv2
 from supervision.annotators.base import BaseAnnotator
 from supervision.annotators.core import (
     BackgroundOverlayAnnotator,
-    BlurAnnotator,
     BoxAnnotator,
     BoxCornerAnnotator,
     CircleAnnotator,
@@ -31,26 +29,32 @@ from supervision.annotators.core import (
     MaskAnnotator,
     OrientedBoxAnnotator,
     PercentageBarAnnotator,
-    PixelateAnnotator,
     PolygonAnnotator,
     RichLabelAnnotator,
     RoundBoxAnnotator,
     TraceAnnotator,
     TriangleAnnotator,
-    _paint_masks_by_area,
+    _blend_64_bit_exactly,
+    _heatmap_hsv_to_bgr_luts,
 )
-from supervision.annotators.utils import ColorLookup
-from supervision.detection.compact_mask import CompactMask
+from supervision.annotators.utils import (
+    PENDING_TRACK_COLOR,
+    PENDING_TRACK_ID,
+    ColorLookup,
+)
+from supervision.config import ORIENTED_BOX_COORDINATES
 from supervision.detection.core import Detections
-from supervision.draw.color import Color
+from supervision.detection.shapes.compact_mask import CompactMask
+from supervision.draw.color import Color, ColorPalette
 from supervision.geometry.core import Position
 from tests.helpers import _create_detections, assert_image_mostly_same
 
 
 def _get_concrete_annotator_subclasses(
-    cls: type[BaseAnnotator],
+    cls: type,
 ) -> Iterator[type[BaseAnnotator]]:
     """Recursively yield non-abstract BaseAnnotator subclasses."""
+    assert issubclass(cls, BaseAnnotator)
     for sub in cls.__subclasses__():
         if not getattr(sub, "__abstractmethods__", None):
             yield sub
@@ -68,7 +72,9 @@ class TestAnnotatorMaskPolicy:
             pytest.param(HaloAnnotator(), id="halo"),
         ],
     )
-    def test_mask_required_annotators_declare_mask_requirement(self, annotator):
+    def test_mask_required_annotators_declare_mask_requirement(
+        self, annotator: BaseAnnotator
+    ) -> None:
         """Annotators that require detections.mask expose the requirement."""
         assert type(annotator).requires_mask is True
 
@@ -86,7 +92,9 @@ class TestAnnotatorMaskPolicy:
             pytest.param(ComparisonAnnotator(), id="comparison"),
         ],
     )
-    def test_mask_optional_annotators_declare_no_mask_requirement(self, annotator):
+    def test_mask_optional_annotators_declare_no_mask_requirement(
+        self, annotator: BaseAnnotator | ComparisonAnnotator
+    ) -> None:
         """Mask-optional annotators do not require mask materialization."""
         assert type(annotator).requires_mask is False
 
@@ -97,11 +105,13 @@ class TestAnnotatorMaskPolicy:
             for cls in _get_concrete_annotator_subclasses(BaseAnnotator)
         ],
     )
-    def test_all_subclasses_have_bool_requires_mask(self, annotator_class):
+    def test_all_subclasses_have_bool_requires_mask(
+        self, annotator_class: type[BaseAnnotator]
+    ) -> None:
         """Every concrete BaseAnnotator subclass declares requires_mask as a bool."""
         assert isinstance(annotator_class.requires_mask, bool)
 
-    def test_exact_mask_requiring_annotator_set(self):
+    def test_exact_mask_requiring_annotator_set(self) -> None:
         """Only MaskAnnotator, PolygonAnnotator, HaloAnnotator require masks."""
         mask_true = {
             cls
@@ -109,30 +119,6 @@ class TestAnnotatorMaskPolicy:
             if cls.requires_mask is True
         }
         assert mask_true == {MaskAnnotator, PolygonAnnotator, HaloAnnotator}
-
-
-@pytest.fixture
-def test_image() -> np.ndarray:
-    """Create a simple blank test image fixture"""
-    return np.zeros((100, 100, 3), dtype=np.uint8)
-
-
-@pytest.fixture
-def test_mask() -> np.ndarray:
-    """Create a simple rectangular mask fixture"""
-    mask = np.zeros((100, 100), dtype=bool)
-    mask[20:80, 20:80] = True
-    return mask
-
-
-@pytest.fixture
-def gradient_image() -> np.ndarray:
-    """Create a gradient test image fixture"""
-    image = np.zeros((100, 100, 3), dtype=np.uint8)
-    for i in range(100):
-        for j in range(100):
-            image[i, j] = [i, j, (i + j) // 2]
-    return image
 
 
 @pytest.mark.parametrize(
@@ -173,8 +159,10 @@ def gradient_image() -> np.ndarray:
     ],
 )
 def test_hex_color_support_across_annotators(
-    factory, expected_colors: dict[str, tuple[int, int, int]]
+    factory: Callable[[], BaseAnnotator],
+    expected_colors: dict[str, tuple[int, int, int]],
 ) -> None:
+    """Hex inputs become the expected colors for each annotator."""
     annotator = factory()
     for attribute_name, expected_rgb in expected_colors.items():
         color = getattr(annotator, attribute_name)
@@ -182,62 +170,42 @@ def test_hex_color_support_across_annotators(
         assert color.as_rgb() == expected_rgb
 
 
+@pytest.mark.parametrize("hex_color", ["#f0f", "f0f", "#f0f8", "#FFF"])
+def test_short_hex_color_matches_color_from_hex(hex_color: str) -> None:
+    """Annotators accept the short hex forms that Color.from_hex documents."""
+    annotator = BoxAnnotator(color=hex_color)
+
+    assert isinstance(annotator.color, Color)
+    assert annotator.color.as_rgb() == Color.from_hex(hex_color).as_rgb()
+
+
 class TestBoxAnnotator:
-    """
-    Verify that BoxAnnotator correctly draws bounding boxes on an image.
+    """Verify that BoxAnnotator correctly draws bounding boxes on an image.
 
     Ensures that `BoxAnnotator` correctly draws bounding boxes on an image, which is
     essential for users to visualize detection results.
     """
 
-    def test_annotate_with_no_detections(self, test_image: np.ndarray) -> None:
-        """
-        Verify that annotation with no detections does not change the image.
-
-        Scenario: Annotating an image with an empty set of detections.
-        Expected: The scene remains unchanged, ensuring no ghost boxes are drawn.
-        """
-        detections = Detections.empty()
-        annotator = BoxAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image: np.ndarray) -> None:
-        """
-        Verify that annotation with a single detection draws a bounding box.
-
-        Scenario: Annotating an image with a single bounding box.
-        Expected: The scene is modified by drawing a box, allowing users to identify
-        a single detected object.
-        """
+    def test_track_lookup_explains_missing_tracker(
+        self, test_image: np.ndarray
+    ) -> None:
+        """Missing track IDs explain how to populate detections before annotation."""
         detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = BoxAnnotator(
-            color=Color.WHITE, thickness=2, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.85)
+        annotator = BoxAnnotator(color_lookup=ColorLookup.TRACK)
 
-    def test_annotate_with_multiple_detections(self, test_image: np.ndarray) -> None:
-        """
-        Verify that annotation with multiple detections draws all bounding boxes.
+        with pytest.raises(
+            ValueError, match="Could not resolve color by track"
+        ) as exc_info:
+            annotator.annotate(scene=test_image, detections=detections)
 
-        Scenario: Annotating an image with multiple bounding boxes of different classes.
-        Expected: All boxes are drawn, enabling visualization of complex scenes with
-        multiple objects.
-        """
-        detections = _create_detections(
-            xyxy=[[10, 10, 40, 40], [60, 60, 90, 90], [10, 60, 40, 90]],
-            class_id=[0, 1, 2],
+        assert str(exc_info.value) == (
+            "Could not resolve color by track because "
+            "Detections do not have tracker_id. Did you run a tracker's "
+            "update(...) method (e.g. ByteTrackTracker) before annotating?"
         )
-        annotator = BoxAnnotator(
-            color=Color.WHITE, thickness=2, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.85)
 
     def test_annotate_with_numpy_color_lookup(self, test_image: np.ndarray) -> None:
-        """
-        Verify that annotation respects custom NumPy color lookup array.
+        """Verify that annotation respects custom NumPy color lookup array.
 
         Scenario: Providing a custom NumPy array for color lookup instead of class IDs.
         Expected: Annotator respects the custom mapping, giving users flexible control
@@ -259,444 +227,305 @@ class TestBoxAnnotator:
         result = annotator.annotate(
             scene=test_image.copy(),
             detections=detections,
-            custom_color_lookup=lookup,
+            # Preserve int16 coverage despite the narrower public type hint.
+            custom_color_lookup=lookup,  # type: ignore[arg-type]
         )
         assert_image_mostly_same(test_image, result, similarity_threshold=0.85)
 
 
-class TestOrientedBoxAnnotator:
-    """Tests for OrientedBoxAnnotator class"""
+@pytest.mark.parametrize(
+    ("annotator_factory", "detections"),
+    [
+        # No ghost boxes: empty set of detections must not touch the scene.
+        pytest.param(BoxAnnotator, Detections.empty(), id="box-empty"),
+        pytest.param(OrientedBoxAnnotator, Detections.empty(), id="oriented-box-empty"),
+        pytest.param(
+            OrientedBoxAnnotator,
+            _create_detections(xyxy=[[10, 10, 90, 90]]),
+            id="oriented-box-without-obb-data",
+        ),
+        pytest.param(ColorAnnotator, Detections.empty(), id="color-empty"),
+        pytest.param(HaloAnnotator, Detections.empty(), id="halo-empty"),
+        pytest.param(
+            partial(HaloAnnotator, color_lookup=ColorLookup.INDEX),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            id="halo-without-masks",
+        ),
+        pytest.param(EllipseAnnotator, Detections.empty(), id="ellipse-empty"),
+        pytest.param(BoxCornerAnnotator, Detections.empty(), id="box-corner-empty"),
+        pytest.param(CircleAnnotator, Detections.empty(), id="circle-empty"),
+        pytest.param(DotAnnotator, Detections.empty(), id="dot-empty"),
+        pytest.param(TriangleAnnotator, Detections.empty(), id="triangle-empty"),
+        pytest.param(RoundBoxAnnotator, Detections.empty(), id="round-box-empty"),
+        pytest.param(
+            PercentageBarAnnotator, Detections.empty(), id="percentage-bar-empty"
+        ),
+    ],
+)
+def test_nothing_to_draw_leaves_scene_unchanged(
+    annotator_factory: Callable[..., Any],
+    detections: Detections,
+    test_image: np.ndarray,
+) -> None:
+    """Empty detections, or ones lacking required data, leave the scene unchanged."""
+    annotator = annotator_factory()
 
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = OrientedBoxAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
+    result = annotator.annotate(scene=test_image.copy(), detections=detections)
 
-    def test_annotate_without_oriented_boxes(self, test_image):
-        """Test that annotate method returns unmodified image when no OBB data"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]])
-        annotator = OrientedBoxAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
+    assert np.array_equal(test_image, result)
 
 
-class TestMaskAnnotator:
-    """Tests for MaskAnnotator class"""
+@pytest.mark.parametrize(
+    ("annotator_factory", "detections", "similarity_threshold"),
+    [
+        pytest.param(
+            partial(
+                BoxAnnotator,
+                color=Color.WHITE,
+                thickness=2,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.85,
+            id="box-single",
+        ),
+        # Every box of a multi-class scene is drawn.
+        pytest.param(
+            partial(
+                BoxAnnotator,
+                color=Color.WHITE,
+                thickness=2,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(
+                xyxy=[[10, 10, 40, 40], [60, 60, 90, 90], [10, 60, 40, 90]],
+                class_id=[0, 1, 2],
+            ),
+            0.85,
+            id="box-multiple",
+        ),
+        pytest.param(
+            partial(
+                ColorAnnotator,
+                color=Color.RED,
+                opacity=1.0,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.3,
+            id="color",
+        ),
+        pytest.param(
+            partial(
+                EllipseAnnotator,
+                color=Color.YELLOW,
+                thickness=2,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.95,
+            id="ellipse",
+        ),
+        pytest.param(
+            partial(
+                BoxCornerAnnotator,
+                color=Color.WHITE,
+                thickness=3,
+                corner_length=10,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.95,
+            id="box-corner",
+        ),
+        pytest.param(
+            partial(
+                CircleAnnotator,
+                color=Color.GREEN,
+                thickness=2,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.95,
+            id="circle",
+        ),
+        pytest.param(
+            partial(
+                DotAnnotator,
+                color=Color.RED,
+                radius=5,
+                position=Position.CENTER,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.95,
+            id="dot",
+        ),
+        pytest.param(
+            partial(
+                TriangleAnnotator,
+                color=Color.RED,
+                base=20,
+                height=20,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.95,
+            id="triangle",
+        ),
+        pytest.param(
+            partial(
+                RoundBoxAnnotator,
+                color=Color.BLUE,
+                thickness=2,
+                roundness=0.5,
+                color_lookup=ColorLookup.INDEX,
+            ),
+            _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0]),
+            0.9,
+            id="round-box",
+        ),
+        pytest.param(
+            partial(PercentageBarAnnotator, color_lookup=ColorLookup.INDEX),
+            _create_detections(
+                xyxy=[[10, 10, 90, 90]], confidence=[0.75], class_id=[0]
+            ),
+            0.93,
+            id="percentage-bar",
+        ),
+    ],
+)
+def test_drawn_detections_keep_scene_mostly_similar(
+    annotator_factory: Callable[..., Any],
+    detections: Detections,
+    similarity_threshold: float,
+    test_image: np.ndarray,
+) -> None:
+    """Drawn detections stay within each annotator's scene similarity threshold."""
+    annotator = annotator_factory()
 
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = MaskAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
+    result = annotator.annotate(scene=test_image.copy(), detections=detections)
 
-    def test_annotate_without_masks(self, test_image):
-        """Test that annotate method returns unmodified image when no masks"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = MaskAnnotator(color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
+    assert_image_mostly_same(
+        test_image, result, similarity_threshold=similarity_threshold
+    )
 
-    def test_annotate_with_single_mask(self, test_image, test_mask):
-        """Test that annotate method correctly draws a single mask"""
-        detections = _create_detections(
-            xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
+
+def _spread_boxes(count: int) -> list[tuple[int, int, int, int]]:
+    """Return `count` one-pixel boxes spread along a 400-pixel-wide row."""
+    return [(x, 5, x + 1, 6) for x in np.linspace(0, 399, count).astype(int).tolist()]
+
+
+def _scene_view(scene: npt.NDArray[np.uint8], flipped: bool) -> npt.NDArray[np.uint8]:
+    """Return a fresh copy of `scene`, as a left-right flipped view if `flipped`."""
+    view: npt.NDArray[np.uint8] = (
+        scene[:, ::-1].copy()[:, ::-1] if flipped else scene.copy()
+    )
+    return view
+
+
+class _ColorCalls:
+    """Record which class indices a custom palette or its colors are asked for."""
+
+    def __init__(self) -> None:
+        """Start with no recorded calls."""
+        self.indices: list[int] = []
+
+    def _record(self, index: int) -> tuple[int, int, int]:
+        """Record one lookup and return a color for it."""
+        self.indices.append(index)
+        return (0, 0, 255)
+
+    def color(self, custom: str) -> ColorPalette:
+        """Return a palette subclass, or a palette of color subclasses."""
+        if custom == "palette":
+            palette = MagicMock(spec=ColorPalette)
+            palette.by_idx.side_effect = lambda index: self._record(index) and Color.RED
+            return palette
+        if custom == "indexed-list":
+            indexed = _IndexedColors(Color.RED for _ in range(8))
+            indexed.calls = self
+            return ColorPalette(indexed)
+        colors: list[Color] = []
+        for index in range(8):
+            color = MagicMock(spec=Color)
+            color.as_bgr.side_effect = lambda index=index: self._record(index)
+            colors.append(color)
+        return ColorPalette(colors)
+
+
+class _IndexedColors(list[Color]):
+    """A color list that supports indexing only, recording each index read."""
+
+    calls: _ColorCalls
+
+    def __iter__(self) -> NoReturn:
+        """Refuse iteration, as an indexed-only container would."""
+        raise TypeError("indexed access only")
+
+    def __getitem__(self, index: Any) -> Any:
+        """Record the index and return the stored color."""
+        self.calls._record(index)
+        return super().__getitem__(index)
+
+
+class _RecordedLookup(np.ndarray):
+    """An integer array that records which positions are read one at a time."""
+
+    reads: list[int]
+
+    def __new__(
+        cls, values: npt.NDArray[np.int_], reads: list[int]
+    ) -> "_RecordedLookup":
+        """Wrap `values` and record scalar reads into `reads`."""
+        array = np.asarray(values).view(cls)
+        array.reads = reads
+        return array
+
+    def __array_finalize__(self, obj: object) -> None:
+        """Share the record with views of the array."""
+        self.reads = getattr(obj, "reads", [])
+
+    def __getitem__(self, key: Any) -> Any:
+        """Record integer reads, then read as a plain array."""
+        if isinstance(key, (int, np.integer)):
+            self.reads.append(int(key))
+        return super().__getitem__(key)
+
+
+def _two_area_detections(class_id: npt.NDArray[np.int_]) -> Detections:
+    """Return two masks of unequal area, the larger one second, with `class_id`."""
+    mask = np.zeros((2, 60, 200), dtype=bool)
+    mask[0, 5:10, 5:10] = True
+    mask[1, 5:15, 150:160] = True
+    return Detections(
+        xyxy=np.array([[5, 5, 9, 9], [150, 5, 159, 14]], dtype=float),
+        mask=mask,
+        class_id=class_id,
+    )
+
+
+def _blurred_shapes(detections: Detections) -> list[tuple[int, ...]]:
+    """Return the height and width of every region halo blurring covers on a scene."""
+    with patch.object(
+        HaloAnnotator,
+        "_blur_masks",
+        autospec=True,
+        side_effect=HaloAnnotator._blur_masks,
+    ) as blur:
+        HaloAnnotator(kernel_size=5).annotate(
+            np.zeros((100, 400, 3), dtype=np.uint8), detections
         )
-        annotator = MaskAnnotator(
-            color=Color.RED, opacity=1.0, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.6)
-
-    def test_annotate_uint8_mask_matches_bool_mask(self, test_image, test_mask):
-        """Test that uint8 and bool masks produce identical overlays."""
-        detections_bool = _create_detections(
-            xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
-        )
-        detections_uint8 = _create_detections(
-            xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
-        )
-        detections_uint8.mask = detections_uint8.mask.astype(np.uint8)
-
-        annotator = MaskAnnotator(
-            color=Color.RED, opacity=1.0, color_lookup=ColorLookup.INDEX
-        )
-        result_bool = annotator.annotate(
-            scene=test_image.copy(), detections=detections_bool
-        )
-        result_uint8 = annotator.annotate(
-            scene=test_image.copy(), detections=detections_uint8
-        )
-        assert np.array_equal(result_bool, result_uint8)
-
-    def test_annotate_blends_only_dense_mask_roi(self, monkeypatch):
-        """Dense mask annotation should blend only the touched ROI."""
-        height, width = 80, 90
-        scene = np.random.default_rng(1).integers(
-            0, 256, (height, width, 3), dtype=np.uint8
-        )
-        masks = np.zeros((2, height, width), dtype=bool)
-        masks[0, 10:20, 15:25] = True
-        masks[1, 45:55, 60:75] = True
-        # inclusive xyxy; floor(x2)+1 gives union ROI (15,10,75,55) → shape (45,60,3)
-        detections = _create_detections(
-            xyxy=[[15.0, 10.0, 24.0, 19.0], [60.0, 45.0, 74.0, 54.0]],
-            mask=masks,
-            class_id=[0, 1],
-        )
-        original_add_weighted = cv2.addWeighted
-        blended_shapes = []
-
-        def add_weighted_spy(src1, alpha, src2, beta, gamma, dst=None, dtype=None):
-            blended_shapes.append(src1.shape)
-            return original_add_weighted(src1, alpha, src2, beta, gamma, dst, dtype)
-
-        monkeypatch.setattr(cv2, "addWeighted", add_weighted_spy)
-
-        result = MaskAnnotator(
-            opacity=0.5, color=Color.RED, color_lookup=ColorLookup.INDEX
-        ).annotate(scene=scene.copy(), detections=detections)
-
-        assert not np.array_equal(result, scene)
-        assert blended_shapes == [(45, 60, 3)]
-
-    def test_annotate_blends_only_compact_mask_roi(self, monkeypatch):
-        """CompactMask annotation should blend only the touched ROI."""
-        height, width = 80, 90
-        scene = np.random.default_rng(2).integers(
-            0, 256, (height, width, 3), dtype=np.uint8
-        )
-        masks = np.zeros((2, height, width), dtype=bool)
-        masks[0, 10:20, 15:25] = True
-        masks[1, 45:55, 60:75] = True
-        xyxy = np.array([[15.0, 10.0, 24.0, 19.0], [60.0, 45.0, 74.0, 54.0]])
-        detections = _create_detections(xyxy=xyxy.tolist(), mask=masks, class_id=[0, 1])
-        detections.mask = CompactMask.from_dense(
-            masks, detections.xyxy, (height, width)
-        )
-        original_add_weighted = cv2.addWeighted
-        blended_shapes = []
-
-        def add_weighted_spy(src1, alpha, src2, beta, gamma, dst=None, dtype=None):
-            blended_shapes.append(src1.shape)
-            return original_add_weighted(src1, alpha, src2, beta, gamma, dst, dtype)
-
-        monkeypatch.setattr(cv2, "addWeighted", add_weighted_spy)
-
-        result = MaskAnnotator(opacity=0.5, color_lookup=ColorLookup.INDEX).annotate(
-            scene=scene.copy(), detections=detections
-        )
-
-        assert not np.array_equal(result, scene)
-        assert blended_shapes == [(45, 60, 3)]
-
-    def test_annotate_skips_all_false_mask_blend(self, monkeypatch):
-        """All-false masks must skip blending — addWeighted must not be called."""
-        height, width = 30, 40
-        scene = np.random.default_rng(3).integers(
-            0, 256, (height, width, 3), dtype=np.uint8
-        )
-        mask = np.zeros((height, width), dtype=bool)
-        detections = _create_detections(
-            xyxy=[[5.0, 5.0, 20.0, 20.0]], mask=[mask], class_id=[0]
-        )
-
-        call_count = []
-
-        def add_weighted_spy(src1, alpha, src2, beta, gamma, dst=None, dtype=None):
-            call_count.append(1)
-            return src2
-
-        monkeypatch.setattr(cv2, "addWeighted", add_weighted_spy)
-
-        result = MaskAnnotator(
-            opacity=0.5, color=Color.RED, color_lookup=ColorLookup.INDEX
-        ).annotate(scene=scene.copy(), detections=detections)
-
-        assert np.array_equal(result, scene)
-        assert len(call_count) == 0, "addWeighted called for all-false masks"
-
-    def test_annotate_pixels_outside_roi_unchanged(self):
-        """Pixels outside the blended ROI must be unchanged from the original scene."""
-        height, width = 80, 90
-        rng = np.random.default_rng(42)
-        scene = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-        # Two masks in the top-left region — ROI should be [10:55, 15:75]
-        masks = np.zeros((2, height, width), dtype=bool)
-        masks[0, 10:20, 15:25] = True
-        masks[1, 45:55, 60:75] = True
-        # inclusive xyxy; floor(x2)+1 gives ROI (15,10,75,55)
-        xyxy = np.array([[15.0, 10.0, 24.0, 19.0], [60.0, 45.0, 74.0, 54.0]])
-        detections = _create_detections(xyxy=xyxy.tolist(), mask=masks, class_id=[0, 1])
-        result = MaskAnnotator(opacity=0.5, color_lookup=ColorLookup.INDEX).annotate(
-            scene=scene.copy(), detections=detections
-        )
-        # Pixels strictly below ROI row-bound (y2=55) must be unchanged
-        assert np.array_equal(result[55:, :], scene[55:, :])
-        # Pixels strictly right of ROI col-bound (x2=75) must be unchanged
-        assert np.array_equal(result[:, 75:], scene[:, 75:])
-
-    def test_annotate_roi_parity_with_full_frame_blend(self):
-        """ROI blend must match reference blend within ±1 (uint8 rounding)."""
-        height, width = 60, 80
-        rng = np.random.default_rng(99)
-        scene = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-        opacity = 0.5
-        # Single mask in bottom-right quadrant
-        masks = np.zeros((1, height, width), dtype=bool)
-        masks[0, 40:55, 50:70] = True
-        # inclusive xyxy; floor(x2)+1 gives ROI scene[40:55, 50:70]
-        xyxy = np.array([[50.0, 40.0, 69.0, 54.0]])
-        detections = _create_detections(xyxy=xyxy.tolist(), mask=masks, class_id=[0])
-
-        # ROI-only result (new optimized behavior)
-        result_roi = MaskAnnotator(
-            opacity=opacity, color=Color.RED, color_lookup=ColorLookup.INDEX
-        ).annotate(scene=scene.copy(), detections=detections)
-
-        # Reference: manually compute expected blend for masked pixels only
-        # RED in BGR = (0, 0, 255); blend = opacity*color + (1-opacity)*scene
-        roi_mask = masks[0]
-        colored = scene.copy()
-        colored[roi_mask] = (0, 0, 255)  # BGR RED
-        ref_blend = np.clip(
-            opacity * colored.astype(np.float32)
-            + (1 - opacity) * scene.astype(np.float32),
-            0,
-            255,
-        ).astype(np.uint8)
-
-        # Masked pixels must match reference within ±1 (uint8 rounding)
-        diff = np.abs(
-            result_roi[roi_mask].astype(np.int16) - ref_blend[roi_mask].astype(np.int16)
-        )
-        assert np.all(diff <= 1), f"Max pixel diff: {diff.max()}"
-
-
-class TestPolygonAnnotator:
-    """Tests for PolygonAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = PolygonAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_without_masks(self, test_image):
-        """Test that annotate method returns unmodified image when no masks"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = PolygonAnnotator(color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_mask(self, test_image, test_mask):
-        """Test that annotate method correctly draws a single polygon from mask"""
-        detections = _create_detections(
-            xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
-        )
-        annotator = PolygonAnnotator(
-            color=Color.WHITE, thickness=2, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.85)
-
-    def test_compact_mask_uses_crops_and_matches_dense_mask(self, monkeypatch):
-        """CompactMask polygons use crops without full-frame mask indexing."""
-        height, width = 80, 90
-        scene = np.zeros((height, width, 3), dtype=np.uint8)
-        masks = np.zeros((3, height, width), dtype=bool)
-        masks[0, 10:20, 15:30] = True
-        masks[0, 32:45, 40:55] = True
-        masks[1] = False
-        masks[2, 50:70, 5:25] = True
-        xyxy = np.array(
-            [[15, 10, 54, 44], [60, 5, 70, 15], [5, 50, 24, 69]],
-            dtype=np.float32,
-        )
-        dense = Detections(xyxy=xyxy, mask=masks, class_id=np.array([0, 1, 2]))
-        compact = Detections(
-            xyxy=xyxy,
-            mask=CompactMask.from_dense(masks, xyxy, (height, width)),
-            class_id=np.array([0, 1, 2]),
-        )
-        annotator = PolygonAnnotator(
-            color=Color.WHITE, thickness=1, color_lookup=ColorLookup.INDEX
-        )
-        expected = annotator.annotate(scene=scene.copy(), detections=dense)
-
-        original_getitem = CompactMask.__getitem__
-
-        def fail_int_index(self, index):
-            if isinstance(index, (int, np.integer)):
-                raise AssertionError("PolygonAnnotator must use CompactMask.crop")
-            return original_getitem(self, index)
-
-        def fail_to_dense(self):
-            raise AssertionError("PolygonAnnotator must not call CompactMask.to_dense")
-
-        monkeypatch.setattr(CompactMask, "__getitem__", fail_int_index)
-        monkeypatch.setattr(CompactMask, "to_dense", fail_to_dense)
-        result = annotator.annotate(scene=scene.copy(), detections=compact)
-
-        assert not np.array_equal(result, scene), "annotator painted nothing"
-        np.testing.assert_array_equal(result, expected)
-
-    def test_annotate_with_empty_compact_mask(self):
-        """N=0 CompactMask returns scene unchanged without error."""
-        height, width = 60, 80
-        scene = np.zeros((height, width, 3), dtype=np.uint8)
-        empty_masks = np.zeros((0, height, width), dtype=bool)
-        xyxy = np.zeros((0, 4), dtype=np.float32)
-        detections = Detections(
-            xyxy=xyxy,
-            mask=CompactMask.from_dense(empty_masks, xyxy, (height, width)),
-            class_id=np.array([], dtype=int),
-        )
-        annotator = PolygonAnnotator(color=Color.WHITE, color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=scene.copy(), detections=detections)
-        np.testing.assert_array_equal(result, scene)
-
-    def test_annotate_with_all_false_compact_mask_unchanged(self):
-        """All-False CompactMask crop (no contours) leaves scene pixels unchanged.
-
-        A detection whose mask is entirely False produces no polygons; the
-        annotator must not paint any pixels for that detection.
-        """
-        height, width = 60, 80
-        scene = np.zeros((height, width, 3), dtype=np.uint8)
-        masks = np.zeros((1, height, width), dtype=bool)
-        xyxy = np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32)
-        detections = Detections(
-            xyxy=xyxy,
-            mask=CompactMask.from_dense(masks, xyxy, (height, width)),
-            class_id=np.array([0]),
-        )
-        annotator = PolygonAnnotator(color=Color.WHITE, color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=scene.copy(), detections=detections)
-        np.testing.assert_array_equal(result, scene)
-
-    def test_annotate_with_single_compact_mask_detection(self):
-        """N=1 CompactMask detection annotates the same as dense mask."""
-        height, width = 60, 80
-        scene = np.zeros((height, width, 3), dtype=np.uint8)
-        mask = np.zeros((height, width), dtype=bool)
-        mask[20:40, 15:55] = True
-        xyxy = np.array([[15.0, 20.0, 54.0, 39.0]], dtype=np.float32)
-        dense = Detections(xyxy=xyxy, mask=np.array([mask]), class_id=np.array([0]))
-        compact = Detections(
-            xyxy=xyxy,
-            mask=CompactMask.from_dense(np.array([mask]), xyxy, (height, width)),
-            class_id=np.array([0]),
-        )
-        annotator = PolygonAnnotator(
-            color=Color.WHITE, thickness=1, color_lookup=ColorLookup.INDEX
-        )
-        expected = annotator.annotate(scene=scene.copy(), detections=dense)
-        result = annotator.annotate(scene=scene.copy(), detections=compact)
-        np.testing.assert_array_equal(result, expected)
-
-    def test_annotate_compact_mask_float_xyxy_truncation(self):
-        """Float xyxy with sub-pixel values are truncated to int before crop decode.
-
-        CompactMask stores bbox origins as int32 (via truncation); PolygonAnnotator
-        must produce the same output whether xyxy is integral or has fractional parts.
-        """
-        height, width = 60, 80
-        scene = np.zeros((height, width, 3), dtype=np.uint8)
-        mask = np.zeros((height, width), dtype=bool)
-        mask[10:30, 5:45] = True
-        xyxy_int = np.array([[5.0, 10.0, 44.0, 29.0]], dtype=np.float32)
-        xyxy_float = np.array([[5.7, 10.9, 44.3, 29.1]], dtype=np.float32)
-        compact_int = Detections(
-            xyxy=xyxy_int,
-            mask=CompactMask.from_dense(np.array([mask]), xyxy_int, (height, width)),
-            class_id=np.array([0]),
-        )
-        compact_float = Detections(
-            xyxy=xyxy_float,
-            mask=CompactMask.from_dense(np.array([mask]), xyxy_float, (height, width)),
-            class_id=np.array([0]),
-        )
-        annotator = PolygonAnnotator(
-            color=Color.WHITE, thickness=1, color_lookup=ColorLookup.INDEX
-        )
-        result_int = annotator.annotate(scene=scene.copy(), detections=compact_int)
-        result_float = annotator.annotate(scene=scene.copy(), detections=compact_float)
-        np.testing.assert_array_equal(result_int, result_float)
-
-    def test_compact_mask_disjoint_contours_offset_correct(self):
-        """Disjoint-contour mask: both polygon blobs translate to correct image coords.
-
-        Verifies coordinate-level correctness of crop→image offset for a mask
-        with two separate blobs. After annotation, boundary pixels of each blob
-        must be painted; pixels between the blobs must remain unpainted.
-        """
-        height, width = 80, 90
-        scene = np.zeros((height, width, 3), dtype=np.uint8)
-        mask = np.zeros((height, width), dtype=bool)
-        mask[10:20, 15:30] = True
-        mask[32:45, 40:55] = True
-        xyxy = np.array([[15.0, 10.0, 54.0, 44.0]], dtype=np.float32)
-        detections = Detections(
-            xyxy=xyxy,
-            mask=CompactMask.from_dense(np.array([mask]), xyxy, (height, width)),
-            class_id=np.array([0]),
-        )
-        annotator = PolygonAnnotator(
-            color=Color.WHITE, thickness=1, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=scene.copy(), detections=detections)
-
-        # Boundary of blob 1 in image space — must be painted
-        assert np.any(result[10:20, 15:30] != 0), "blob 1 boundary not painted"
-        # Boundary of blob 2 in image space — must be painted
-        assert np.any(result[32:45, 40:55] != 0), "blob 2 boundary not painted"
-        # Gap between blobs — no polygon pixels expected here
-        assert np.all(result[21:31, :] == 0), "gap between blobs has stray pixels"
-
-
-class TestColorAnnotator:
-    """Tests for ColorAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = ColorAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a single color box"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = ColorAnnotator(
-            color=Color.RED, opacity=1.0, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.3)
+    return [call.args[1].shape[:2] for call in blur.call_args_list]
 
 
 class TestHaloAnnotator:
-    """Tests for HaloAnnotator class"""
+    """Tests for HaloAnnotator class."""
 
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = HaloAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_without_masks(self, test_image):
-        """Test that annotate method returns unmodified image when no masks"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = HaloAnnotator(color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_mask(self, test_image, test_mask):
-        """Test that annotate method correctly draws a single halo"""
+    def test_annotate_with_single_mask(
+        self, test_image: np.ndarray, test_mask: np.ndarray
+    ) -> None:
+        """Test that annotate method correctly draws a single halo."""
         detections = _create_detections(
             xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
         )
@@ -709,7 +538,9 @@ class TestHaloAnnotator:
         result = annotator.annotate(scene=test_image.copy(), detections=detections)
         assert_image_mostly_same(test_image, result, similarity_threshold=0.85)
 
-    def test_annotate_uint8_mask_matches_bool_mask(self, test_image, test_mask):
+    def test_annotate_uint8_mask_matches_bool_mask(
+        self, test_image: np.ndarray, test_mask: np.ndarray
+    ) -> None:
         """Test that uint8 and bool masks produce identical halos."""
         detections_bool = _create_detections(
             xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
@@ -717,6 +548,7 @@ class TestHaloAnnotator:
         detections_uint8 = _create_detections(
             xyxy=[[10, 10, 90, 90]], mask=[test_mask], class_id=[0]
         )
+        assert isinstance(detections_uint8.mask, np.ndarray)
         detections_uint8.mask = detections_uint8.mask.astype(np.uint8)
 
         annotator = HaloAnnotator(
@@ -733,7 +565,7 @@ class TestHaloAnnotator:
         )
         assert np.array_equal(result_bool, result_uint8)
 
-    def test_annotate_with_all_false_mask_preserves_scene(self):
+    def test_annotate_with_all_false_mask_preserves_scene(self) -> None:
         """Test that an all-False mask leaves the scene unchanged, not corrupted."""
         scene = np.full((100, 100, 3), 127, dtype=np.uint8)
         masks = [np.zeros((100, 100), dtype=bool)]
@@ -743,1030 +575,510 @@ class TestHaloAnnotator:
         result = HaloAnnotator().annotate(scene=scene.copy(), detections=detections)
         assert np.array_equal(result, scene)
 
-
-class TestPaintMasksByArea:
-    """Tests for the _paint_masks_by_area helper function."""
-
-    def test_paint_masks_by_area_is_noop_without_masks(self):
-        """_paint_masks_by_area is a no-op when detections carry no mask."""
-        canvas = np.full((10, 10, 3), 7, dtype=np.uint8)
-        detections = _create_detections(xyxy=[[1, 1, 8, 8]], class_id=[0])
-        _paint_masks_by_area(canvas, detections, Color.RED, ColorLookup.INDEX)
-        assert np.array_equal(canvas, np.full((10, 10, 3), 7, dtype=np.uint8))
-
-    def test_union_accumulation_dense(self):
-        """Dense path: collect_union=True returns array covering all painted pixels."""
-        height, width = 50, 60
-        canvas = np.zeros((height, width, 3), dtype=np.uint8)
-        masks = [np.zeros((height, width), dtype=bool)]
-        masks[0][5:20, 10:40] = True
-        detections = _create_detections(
-            xyxy=[[10.0, 5.0, 40.0, 20.0]], mask=masks, class_id=[0]
-        )
-        result_union = _paint_masks_by_area(
-            canvas, detections, Color.RED, ColorLookup.INDEX, collect_union=True
-        )
-        assert result_union is not None
-        # every painted pixel must be in the union (RED is BGR (0, 0, 255),
-        # so detect painted pixels via any non-zero channel)
-        painted = canvas.any(axis=-1)
-        assert np.array_equal(painted, result_union)
-
-    def test_union_accumulation_compact(self):
-        """CompactMask path: collect_union=True returns array matching dense."""
-        height, width = 50, 60
-        mask = np.zeros((height, width), dtype=bool)
-        mask[5:20, 10:40] = True
-        xyxy = np.array([[10.0, 5.0, 40.0, 20.0]])
-
-        canvas_dense = np.zeros((height, width, 3), dtype=np.uint8)
-        dense = _create_detections(xyxy=xyxy.tolist(), mask=[mask], class_id=[0])
-        union_dense = _paint_masks_by_area(
-            canvas_dense, dense, Color.RED, ColorLookup.INDEX, collect_union=True
-        )
-
-        canvas_compact = np.zeros((height, width, 3), dtype=np.uint8)
-        compact = _create_detections(xyxy=xyxy.tolist(), mask=[mask], class_id=[0])
-        compact.mask = CompactMask.from_dense(
-            np.array([mask]), compact.xyxy, (height, width)
-        )
-        union_compact = _paint_masks_by_area(
-            canvas_compact, compact, Color.RED, ColorLookup.INDEX, collect_union=True
-        )
-
-        assert union_dense is not None
-        assert union_compact is not None
-        # compact union must cover exactly the same pixels as dense union
-        assert np.array_equal(union_dense, union_compact)
-
-    def test_compact_mask_drops_pixels_outside_bbox(self):
-        """CompactMask is lossy: True pixels outside xyxy bbox are silently dropped.
-
-        This test documents that compact and dense paths diverge when a mask has
-        True pixels outside its bounding box — the 'bit-identical' claim holds
-        only for bbox-contained masks.
-        """
-        height, width = 50, 60
-        mask = np.zeros((height, width), dtype=bool)
-        mask[5:25, 10:40] = True  # mask extends 5 rows beyond bbox bottom
-
-        bbox = [[10.0, 5.0, 40.0, 20.0]]  # y2=20 clips the mask at row 20
-
-        canvas_dense = np.zeros((height, width, 3), dtype=np.uint8)
-        dense = _create_detections(xyxy=bbox, mask=[mask], class_id=[0])
-        _paint_masks_by_area(canvas_dense, dense, Color.RED, ColorLookup.INDEX)
-
-        canvas_compact = np.zeros((height, width, 3), dtype=np.uint8)
-        compact = _create_detections(xyxy=bbox, mask=[mask], class_id=[0])
-        compact.mask = CompactMask.from_dense(
-            np.array([mask]), compact.xyxy, (height, width)
-        )
-        _paint_masks_by_area(canvas_compact, compact, Color.RED, ColorLookup.INDEX)
-
-        # Dense paints all True pixels incl. rows 21-24; compact only within bbox.
-        assert not np.array_equal(canvas_dense, canvas_compact), (
-            "Expected divergence: compact mask drops True pixels outside bbox"
-        )
-        # Compact subset: every pixel painted by compact is also painted by dense.
-        compact_painted = canvas_compact.any(axis=-1)
-        dense_painted = canvas_dense.any(axis=-1)
-        assert np.all(dense_painted[compact_painted])
-
-    def test_canvas_origin_nonzero_paints_at_correct_position(self):
-        """Non-zero canvas_origin should offset mask coordinates into canvas."""
-        height, width = 30, 40
-        # Subcanvas covering region [10:25, 15:30] of the full image (15x15 px).
-        canvas = np.zeros((15, 15, 3), dtype=np.uint8)
-        # Mask in full-image coords: True at rows 12:18, cols 17:22.
-        # In canvas coords (origin=(15, 10)): rows 2:8, cols 2:7.
-        full_mask = np.zeros((height, width), dtype=bool)
-        full_mask[12:18, 17:22] = True
-        detections = Detections(
-            xyxy=np.array([[17.0, 12.0, 21.0, 17.0]]),
-            mask=full_mask[np.newaxis],
-            class_id=np.array([0]),
-        )
-        _paint_masks_by_area(
-            canvas,
-            detections,
-            Color.RED,
-            ColorLookup.INDEX,
-            canvas_origin=(15, 10),
-        )
-        # Pixels inside the mapped region should be BGR red (0, 0, 255)
-        assert np.all(canvas[2:8, 2:7] == (0, 0, 255))
-        # Pixels outside the painted region must remain zero
-        assert canvas[0, 0].tolist() == [0, 0, 0]
-
-
-class TestCompactMaskParity:
-    """Tests that CompactMask and dense mask produce identical annotator output."""
-
     @pytest.mark.parametrize(
-        "annotator_factory",
+        "boxes",
         [
+            pytest.param([(10, 10, 30, 40), (120, 70, 150, 90)], id="apart"),
+            pytest.param([(10, 10, 30, 40), (34, 12, 50, 30)], id="halos-meet"),
             pytest.param(
-                lambda: MaskAnnotator(opacity=1.0, color_lookup=ColorLookup.INDEX),
-                id="mask",
+                [(10, 10, 30, 30), (36, 10, 56, 30), (62, 10, 82, 30)], id="chain"
             ),
-            pytest.param(
-                lambda: PolygonAnnotator(
-                    color=Color.WHITE, thickness=1, color_lookup=ColorLookup.INDEX
-                ),
-                id="polygon",
-            ),
-            pytest.param(
-                lambda: HaloAnnotator(kernel_size=15, color_lookup=ColorLookup.INDEX),
-                id="halo",
-            ),
+            pytest.param([(0, 0, 12, 9), (188, 91, 200, 100)], id="frame-corners"),
+            pytest.param([(10, 10, 40, 40), (25, 25, 60, 60)], id="overlapping"),
+            pytest.param([(10, 10, 60, 60), (20, 20, 30, 30)], id="nested"),
+            pytest.param([(20, 20, 30, 30), (10, 10, 60, 60)], id="nested-small-first"),
         ],
     )
-    def test_annotator_compact_mask_matches_dense_mask(self, annotator_factory):
-        """CompactMask detections annotate identically to dense bool masks."""
-        height, width = 120, 160
+    @pytest.mark.parametrize("kernel_size", [1, 6, 9, 31])
+    @pytest.mark.parametrize("channels", [None, 1, 3, 4])
+    @pytest.mark.parametrize("compact", [False, True])
+    @pytest.mark.parametrize("flipped", [False, True])
+    def test_regions_match_whole_frame(
+        self,
+        boxes: list[tuple[int, int, int, int]],
+        kernel_size: int,
+        channels: int | None,
+        compact: bool,
+        flipped: bool,
+    ) -> None:
+        """Halos drawn region by region match halos drawn on the whole frame."""
+        # given
         rng = np.random.default_rng(0)
-        scene = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-        boxes = [[10, 10, 70, 60], [40, 30, 150, 110], [90, 70, 140, 115]]
-        masks = []
-        for x1, y1, x2, y2 in boxes:
-            mask = np.zeros((height, width), dtype=bool)
-            mask[y1 : y2 + 1, x1 : x2 + 1] = True
-            masks.append(mask)
-        class_id = [0, 1, 2]
-        xyxy = [[float(value) for value in box] for box in boxes]
+        shape = (100, 200) if channels is None else (100, 200, channels)
+        scene = rng.integers(0, 256, shape, dtype=np.uint8)
+        if channels == 4:
+            scene[..., 3] = np.where(rng.random((100, 200)) < 0.5, 255, 90)
+        mask = np.zeros((len(boxes), 100, 200), dtype=bool)
+        for index, (x1, y1, x2, y2) in enumerate(boxes):
+            mask[index, y1:y2, x1:x2] = rng.random((y2 - y1, x2 - x1)) < 0.8
+        xyxy = np.array(boxes, dtype=float)
+        masks: npt.NDArray[np.bool_] | CompactMask = mask
+        if compact:
+            masks = CompactMask.from_dense(mask, xyxy - [0, 0, 1, 1], (100, 200))
+        detections = Detections(xyxy=xyxy, mask=masks, class_id=np.arange(len(boxes)))
+        annotator = HaloAnnotator(kernel_size=kernel_size, opacity=0.9)
+        # The whole frame with no stored mask boxes is drawn exactly as before.
+        whole_frame = ([((0, 0, 200, 100), None)], None)
+        with patch(
+            "supervision.annotators.core._plan_halo_regions", return_value=whole_frame
+        ):
+            expected = annotator.annotate(_scene_view(scene, flipped), detections)
 
-        dense = _create_detections(xyxy=xyxy, mask=masks, class_id=class_id)
-        compact = _create_detections(xyxy=xyxy, mask=masks, class_id=class_id)
-        compact.mask = CompactMask.from_dense(
-            np.array(masks), compact.xyxy, (height, width)
-        )
+        # when
+        result = annotator.annotate(_scene_view(scene, flipped), detections)
 
-        result_dense = annotator_factory().annotate(
-            scene=scene.copy(), detections=dense
-        )
-        result_compact = annotator_factory().annotate(
-            scene=scene.copy(), detections=compact
-        )
+        # then
+        assert np.array_equal(result, expected)
 
-        assert not np.array_equal(result_dense, scene), "annotator painted nothing"
-        assert np.array_equal(result_dense, result_compact)
-
-    def test_annotator_compact_mask_handles_edge_clipping(self):
-        """CompactMask detection straddling image edge paints via NumPy clip."""
-        height, width = 50, 60
-        rng = np.random.default_rng(42)
-        scene = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-
-        # Box extends 10 pixels beyond right/bottom edges
-        mask = np.zeros((height, width), dtype=bool)
-        mask[40:height, 50:width] = True
-        bbox = [[50.0, 40.0, width + 10.0, height + 10.0]]
-
-        detections = _create_detections(xyxy=bbox, mask=[mask], class_id=[0])
-        detections.mask = CompactMask.from_dense(
-            np.array([mask]), detections.xyxy, (height, width)
-        )
-
-        annotator = MaskAnnotator(opacity=1.0, color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=scene.copy(), detections=detections)
-        # Result must differ from scene (something was painted) and must not raise
-        assert not np.array_equal(result, scene), "Expected pixels to be painted"
-
-
-class TestHeatMapAnnotator:
-    """Tests for HeatMapAnnotator class"""
-
-    def test_annotate_with_no_detections_does_not_warn(
-        self, test_image: np.ndarray
+    @pytest.mark.parametrize(
+        ("boxes", "whole_frame"),
+        [
+            pytest.param([(10, 5, 20, 15), (300, 5, 310, 15)], False, id="apart"),
+            pytest.param([(20, 7, 205, 93)], False, id="just-under-half"),
+            pytest.param([(20, 7, 206, 93)], True, id="exactly-half"),
+            pytest.param(_spread_boxes(64), False, id="most-masks"),
+            pytest.param(_spread_boxes(65), True, id="too-many-masks"),
+        ],
+    )
+    def test_blurs_regions_unless_crowded(
+        self, boxes: list[tuple[int, int, int, int]], whole_frame: bool
     ) -> None:
-        """Empty detections must not trigger a divide-by-zero RuntimeWarning."""
-        detections = Detections.empty()
-        annotator = HeatMapAnnotator()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
+        """Masks are blurred in regions under half the frame and the mask cap."""
+        # given
+        mask = np.zeros((len(boxes), 100, 400), dtype=bool)
+        for index, (x1, y1, x2, y2) in enumerate(boxes):
+            mask[index, y1:y2, x1:x2] = True
+        detections = Detections(
+            xyxy=np.array(boxes, dtype=float) - [0, 0, 1, 1],
+            mask=mask,
+            class_id=np.zeros(len(boxes), dtype=int),
+        )
 
-    def test_annotate_with_single_detection(self, test_image: np.ndarray) -> None:
-        """Single detection must produce visible heat — result differs from input."""
-        annotator = HeatMapAnnotator()
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]])
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert not np.array_equal(test_image, result)
+        # when
+        shapes = _blurred_shapes(detections)
 
-    def test_annotate_state_preserved_after_empty_call(
-        self, test_image: np.ndarray
+        # then
+        assert shapes
+        assert ((100, 400) in shapes) == whole_frame
+        assert len(shapes) == 1 or not whole_frame
+
+    def test_empty_compact_mask_blurs_whole_frame(self) -> None:
+        """A compact mask with no foreground takes the whole-frame path."""
+        # given
+        mask = np.zeros((2, 100, 400), dtype=bool)
+        mask[1, 60:70, 300:310] = True
+        xyxy = np.array([[10, 10, 19, 19], [300, 60, 309, 69]], dtype=float)
+        detections = Detections(
+            xyxy=xyxy,
+            mask=CompactMask.from_dense(mask, xyxy, (100, 400)),
+            class_id=np.zeros(2, dtype=int),
+        )
+
+        # when
+        shapes = _blurred_shapes(detections)
+
+        # then
+        assert shapes == [(100, 400)]
+
+    @pytest.mark.parametrize(
+        ("second_mask", "kernel_size", "off_frame"),
+        [
+            pytest.param(False, 5, False, id="empty-mask"),
+            pytest.param(True, 0, False, id="zero-kernel"),
+            pytest.param(True, 5, True, id="compact-crop-off-frame"),
+        ],
+    )
+    def test_invalid_color_raises_first(
+        self, second_mask: bool, kernel_size: int, off_frame: bool
     ) -> None:
-        """Empty call must not poison accumulated heat."""
-        annotator = HeatMapAnnotator()
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]])
-        annotator.annotate(scene=test_image.copy(), detections=Detections.empty())
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert not np.array_equal(test_image, result)
+        """An invalid color raises before anything else, and leaves the scene."""
+        # given
+        mask = np.zeros((2, 80, 100), dtype=bool)
+        mask[0, 10:20, 10:20] = True
+        mask[1, 50:60, 50:60] = second_mask
+        masks: npt.NDArray[np.bool_] | CompactMask = mask
+        if off_frame:
+            # Public constructors clip crops to the image, so only the raw
+            # constructor can place the second crop past the frame's edges.
+            compact = CompactMask.from_dense(
+                mask, np.array([[10, 10, 19, 19], [50, 50, 59, 59]]), (80, 100)
+            )
+            offsets = compact.offsets.copy()
+            offsets[1] = (200, 200)
+            masks = CompactMask(compact._rles, compact._crop_shapes, offsets, (80, 100))
+        detections = Detections(
+            xyxy=np.array([[10, 10, 19, 19], [50, 50, 60, 60]], dtype=float),
+            mask=masks,
+            class_id=np.zeros(2, dtype=int),
+            tracker_id=np.array([PENDING_TRACK_ID, 5]),
+        )
+        annotator = HaloAnnotator(
+            color=ColorPalette([]),
+            color_lookup=ColorLookup.TRACK,
+            kernel_size=kernel_size,
+        )
+        scene = np.zeros((80, 100, 3), dtype=np.uint8)
 
-    def test_annotate_empty_after_real_does_not_warn(
-        self, test_image: np.ndarray
+        # when
+        with pytest.raises(ValueError, match="must contain at least one color"):
+            annotator.annotate(scene, detections)
+
+        # then
+        assert not scene.any()
+
+    @pytest.mark.parametrize("custom", ["palette", "colors", "indexed-list"])
+    def test_colors_are_looked_up_in_area_order(self, custom: str) -> None:
+        """A custom palette or color is asked once per mask, largest mask first."""
+        # given
+        detections = _two_area_detections(np.array([3, 7]))
+        calls = _ColorCalls()
+        annotator = HaloAnnotator(color=calls.color(custom), kernel_size=5)
+
+        # when
+        annotator.annotate(np.zeros((60, 200, 3), dtype=np.uint8), detections)
+
+        # then
+        assert calls.indices == [7, 3]
+
+    @pytest.mark.parametrize("source", ["custom_color_lookup", "class_id"])
+    def test_lookup_array_subclass_is_read_in_area_order(self, source: str) -> None:
+        """A lookup array subclass is read from the largest mask down."""
+        # given
+        reads: list[int] = []
+        lookup = _RecordedLookup(np.array([3, 7]), reads)
+        detections = _two_area_detections(
+            lookup if source == "class_id" else np.array([3, 7])
+        )
+        custom_lookup = lookup if source == "custom_color_lookup" else None
+        annotator = HaloAnnotator(kernel_size=5)
+
+        # when
+        annotator.annotate(
+            np.zeros((60, 200, 3), dtype=np.uint8),
+            detections,
+            custom_color_lookup=custom_lookup,
+        )
+
+        # then
+        assert reads[-2:] == [1, 0]
+
+    def test_regions_share_the_brightest_halo(self) -> None:
+        """A dim halo far from a bright one is scaled by the bright one, as before."""
+        # given
+        scene = np.zeros((60, 200, 3), dtype=np.uint8)
+        mask = np.zeros((2, 60, 200), dtype=bool)
+        mask[0, 20:40, 10:30] = True
+        mask[1, 20:40, 170:190] = True
+        detections = Detections(
+            xyxy=np.array([[10, 20, 29, 39], [170, 20, 189, 39]], dtype=float),
+            mask=mask,
+            class_id=np.array([0, 1]),
+        )
+        palette = ColorPalette([Color(255, 255, 255), Color(40, 40, 40)])
+        annotator = HaloAnnotator(color=palette, kernel_size=5, opacity=1.0)
+
+        # when
+        result = annotator.annotate(scene, detections)
+
+        # then
+        # Next to each mask the blur window holds 2 of 5 mask columns: 102 for white
+        # and 16 for the dim color. White is the brightest halo, so it is drawn fully
+        # and the dim one at 16 / 102 opacity: 16 * 16 / 102 = 2.5. Alone it is 16.
+        assert result[30, 30].tolist() == [102, 102, 102]
+        assert result[30, 190].tolist() == [2, 2, 2]
+
+    @pytest.fixture
+    def halo_detections(self) -> Detections:
+        """Create a single square mask for a 100-by-300 scene."""
+        mask = np.zeros((100, 300), dtype=bool)
+        mask[20:30, 20:30] = True
+        return _create_detections(xyxy=[[20, 20, 30, 30]], mask=[mask], class_id=[0])
+
+    @pytest.mark.parametrize(
+        ("dtype", "channels", "value", "opacity", "halo_pixel"),
+        [
+            pytest.param(np.uint16, 3, 1000, 0.8, [212, 203, 207], id="uint16"),
+            pytest.param(np.uint16, 0, 1000, 0.8, 212, id="uint16-gray"),
+            pytest.param(
+                np.uint16,
+                4,
+                [1000, 1000, 1000, 500],
+                0.8,
+                [212, 203, 207, 500],
+                id="uint16-bgra",
+            ),
+            pytest.param(np.int16, 3, -5, 0.8, [11, 3, 7], id="int16-negative"),
+            pytest.param(np.float32, 3, 10.7, 0.8, [14.94, 6.14, 10.14], id="float32"),
+            pytest.param(np.int64, 3, 2**63 - 1, 1.0, [16, 5, 10], id="int64-full"),
+            pytest.param(np.uint64, 3, 2**64 - 1, 1.0, [16, 5, 10], id="uint64-full"),
+            pytest.param(np.uint16, 3, 2**16 - 1, 1.0, [16, 5, 10], id="uint16-full"),
+        ],
+    )
+    def test_non_uint8_scene_blends_only_halo_pixels(
+        self,
+        dtype: npt.DTypeLike,
+        channels: int,
+        value: float | list[int],
+        opacity: float,
+        halo_pixel: float | list[float],
+        halo_detections: Detections,
     ) -> None:
-        """Empty call after heat accumulated must not trigger RuntimeWarning."""
-        annotator = HeatMapAnnotator()
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]])
-        annotator.annotate(scene=test_image.copy(), detections=detections)
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", RuntimeWarning)
-            annotator.annotate(scene=test_image.copy(), detections=Detections.empty())
+        """Non-uint8 scenes keep their dtype and every pixel outside the halo."""
+        shape = (100, 300, channels) if channels else (100, 300)
+        scene: npt.NDArray[Any] = np.full(shape, value, dtype=dtype)
 
-    def test_annotate_resets_when_resolution_changes(self) -> None:
-        """Changing frame resolution must reset heat state instead of crashing."""
-        annotator = HeatMapAnnotator()
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]])
-        first_scene = np.zeros((100, 100, 3), dtype=np.uint8)
-        second_scene = np.zeros((120, 80, 3), dtype=np.uint8)
+        result = HaloAnnotator(opacity=opacity).annotate(
+            scene=scene.copy(), detections=halo_detections
+        )
 
-        annotator.annotate(scene=first_scene.copy(), detections=detections)
-        result = annotator.annotate(scene=second_scene.copy(), detections=detections)
+        assert result.dtype == dtype
+        assert np.allclose(result[25, 15], halo_pixel, atol=1e-5)
+        assert np.array_equal(result[:, 100:], scene[:, 100:])
+        assert np.array_equal(result[20:30, 20:30], scene[20:30, 20:30])
 
-        assert result.shape == second_scene.shape
-        assert annotator.heat_mask is not None
-        assert annotator.heat_mask.shape == second_scene.shape[:2]
-
-    def test_annotate_hottest_region_survives_uint8_wrap(
-        self, test_image: np.ndarray
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        [
+            pytest.param(np.int64, 2**63 - 1, id="int64-max"),
+            pytest.param(np.int64, 2**63 - 2, id="int64-below-max"),
+            pytest.param(np.int64, 2**53 + 3, id="int64-above-float-precision"),
+            pytest.param(np.int64, 2**53 + 1, id="int64-rounds-into-float-range"),
+            pytest.param(np.int64, 2**53 - 1, id="int64-just-below-float-exact"),
+            pytest.param(np.int64, -(2**53 + 1), id="int64-below-float-precision"),
+            pytest.param(np.int64, -(2**53) + 1, id="int64-just-inside-negative-exact"),
+            pytest.param(np.int64, -(2**63), id="int64-min"),
+            pytest.param(np.uint64, 2**64 - 1, id="uint64-max"),
+            pytest.param(np.uint64, 2**64 - 2, id="uint64-below-max"),
+            pytest.param(np.uint64, 2**53 + 3, id="uint64-above-float-precision"),
+            pytest.param(np.uint64, 2**53 + 1, id="uint64-rounds-into-float-range"),
+            pytest.param(np.uint64, 2**53 - 1, id="uint64-just-below-float-exact"),
+            pytest.param(np.uint64, 0, id="uint64-min"),
+        ],
+    )
+    def test_faint_halo_keeps_64_bit_values(
+        self, dtype: npt.DTypeLike, value: int, halo_detections: Detections
     ) -> None:
-        """Heat count at 2^8=256 must not wrap uint8 to zero and blank the region."""
-        annotator = HeatMapAnnotator()
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]])
-        for _ in range(256):
-            result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        region_painted = np.count_nonzero(
-            np.any(result[20:60, 20:60] != test_image[20:60, 20:60], axis=2)
+        """A faint halo keeps 64-bit values exactly, including the dtype limits."""
+        scene: npt.NDArray[Any] = np.full((100, 300, 3), value, dtype=dtype)
+
+        with np.errstate(invalid="raise"):
+            result = HaloAnnotator(opacity=1e-20).annotate(
+                scene=scene.copy(), detections=halo_detections
+            )
+
+        assert np.array_equal(result, scene)
+
+    @pytest.mark.parametrize("opacity", [0.8, 1.0, 1.5])
+    @pytest.mark.parametrize(
+        ("dtype", "reference_dtype", "low", "high"),
+        [
+            pytest.param(np.int64, np.int32, -1000, 1000, id="signed"),
+            pytest.param(np.uint64, np.uint16, 0, 256, id="unsigned"),
+        ],
+    )
+    def test_small_64_bit_values_match_narrower_integer_blend(
+        self,
+        dtype: npt.DTypeLike,
+        reference_dtype: npt.DTypeLike,
+        low: int,
+        high: int,
+        opacity: float,
+        halo_detections: Detections,
+    ) -> None:
+        """Small 64-bit pixel values blend the same way as narrower integers."""
+        scene = np.random.default_rng(0).integers(low, high, (100, 300, 3))
+        annotator = HaloAnnotator(opacity=opacity)
+
+        result = annotator.annotate(
+            scene=scene.astype(dtype), detections=halo_detections
         )
-        assert region_painted > 100
-
-    def test_reset_clears_accumulated_heat(self, test_image: np.ndarray) -> None:
-        """reset() must zero accumulation so a reused annotator matches a fresh one.
-
-        The heatmap colours each pixel by its heat *relative to the current
-        maximum*, so a single uniformly-painted region always renders identically
-        regardless of its absolute count. To make the assertion actually depend on
-        reset having zeroed the buffer, heat is first built up on region A alone,
-        then after reset both region A and a fresh region B are annotated together.
-        If reset truly zeroed the buffer, A and B carry equal heat and the frame
-        matches a never-used annotator; if reset were a no-op, A's carried-over
-        count would dominate the max-normalisation and B would render a different
-        hue — so byte-equality with the fresh annotator can only hold when the
-        accumulation was genuinely discarded.
-        """
-        region_a = _create_detections(xyxy=[[10, 10, 30, 30]])
-        region_a_and_b = _create_detections(xyxy=[[10, 10, 30, 30], [60, 60, 90, 90]])
-        reused = HeatMapAnnotator()
-        for _ in range(5):
-            reused.annotate(scene=test_image.copy(), detections=region_a)
-        reused.reset()
-        reused_result = reused.annotate(
-            scene=test_image.copy(), detections=region_a_and_b
+        reference = annotator.annotate(
+            scene=scene.astype(reference_dtype), detections=halo_detections
         )
 
-        fresh = HeatMapAnnotator()
-        fresh_result = fresh.annotate(
-            scene=test_image.copy(), detections=region_a_and_b
-        )
+        assert np.array_equal(result, reference)
 
-        assert np.array_equal(reused_result, fresh_result)
+    @pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+    def test_huge_opacity_saturates_64_bit_scene(
+        self, dtype: npt.DTypeLike, halo_detections: Detections
+    ) -> None:
+        """An opacity far above 1 saturates 64-bit pixels without an invalid cast."""
+        with np.errstate(invalid="raise"):
+            result = HaloAnnotator(opacity=1e20).annotate(
+                scene=np.zeros((100, 300, 3), dtype=dtype), detections=halo_detections
+            )
+
+        assert result.max() == np.iinfo(dtype).max
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            pytest.param(np.uint8, id="uint8"),
+            pytest.param(np.int64, id="int64"),
+            pytest.param(np.float32, id="float32"),
+        ],
+    )
+    def test_extreme_opacity_matches_default_under_strict_errors(
+        self, dtype: npt.DTypeLike, halo_detections: Detections
+    ) -> None:
+        """Strict NumPy error handling preserves the default blend for huge opacity."""
+        scene: npt.NDArray[Any] = np.zeros((100, 300, 3), dtype=dtype)
+        annotator = HaloAnnotator(opacity=1e308)
+        expected = annotator.annotate(scene=scene.copy(), detections=halo_detections)
+
+        with np.errstate(all="raise"):
+            result = annotator.annotate(scene=scene, detections=halo_detections)
+
+        np.testing.assert_array_equal(result, expected)
+
+    @pytest.mark.parametrize(
+        ("dtype", "value"),
+        [
+            pytest.param(np.int64, -(2**63), id="signed-min"),
+            pytest.param(np.uint64, 2**64 - 1, id="unsigned-max"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "weight",
+        [
+            0.75,
+            0.8,
+            pytest.param(2.0**-11, id="shift-63"),
+            pytest.param(2.0**-12, id="shift-64"),
+            pytest.param(2.0**-13, id="shift-65"),
+            pytest.param(float.fromhex("0x0.0000000000001p-1022"), id="subnormal"),
+            pytest.param(1.5, id="overshoot"),
+        ],
+    )
+    def test_exact_64_bit_blend_matches_fraction(
+        self, dtype: npt.DTypeLike, value: int, weight: float
+    ) -> None:
+        """Large integer pixels move by the exact truncated fractional change."""
+        halo_color = 16
+        pixels = np.array([[value]], dtype=dtype)
+        colors = np.array([[halo_color]], dtype=np.uint8)
+        weights = np.array([[weight]])
+        limits = np.iinfo(dtype)
+        blended = value + int(Fraction(weight) * (halo_color - value))
+        expected = min(max(blended, limits.min), limits.max)
+
+        result = _blend_64_bit_exactly(pixels, colors, weights, limits)
+
+        assert result.tolist() == [[expected]]
 
 
-class TestEllipseAnnotator:
-    """Tests for EllipseAnnotator class"""
+@pytest.mark.parametrize(
+    ("annotator_class", "position_argument"),
+    [
+        pytest.param(CropAnnotator, "position", id="crop"),
+        pytest.param(DotAnnotator, "position", id="dot"),
+        pytest.param(HeatMapAnnotator, "position", id="heat-map"),
+        pytest.param(IconAnnotator, "icon_position", id="icon"),
+        pytest.param(LabelAnnotator, "text_position", id="label"),
+        pytest.param(PercentageBarAnnotator, "position", id="percentage-bar"),
+        pytest.param(RichLabelAnnotator, "text_position", id="rich-label"),
+        pytest.param(TriangleAnnotator, "position", id="triangle"),
+    ],
+)
+def test_empty_detections_leave_scene_unchanged(
+    annotator_class: Callable[..., Any],
+    position_argument: str,
+    test_image: np.ndarray,
+) -> None:
+    """A frame with no detections has no anchors, so it must not demand a mask."""
+    annotator = annotator_class(**{position_argument: Position.CENTER_OF_MASS})
 
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = EllipseAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
+    result = annotator.annotate(scene=test_image.copy(), detections=Detections.empty())
 
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a single ellipse"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = EllipseAnnotator(
-            color=Color.YELLOW, thickness=2, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.95)
+    assert np.array_equal(result, test_image)
 
 
 class TestBoxCornerAnnotator:
-    """Tests for BoxCornerAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = BoxCornerAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws box corners"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = BoxCornerAnnotator(
-            color=Color.WHITE,
-            thickness=3,
-            corner_length=10,
-            color_lookup=ColorLookup.INDEX,
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.95)
-
-
-class TestCircleAnnotator:
-    """Tests for CircleAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = CircleAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a circle"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = CircleAnnotator(
-            color=Color.GREEN, thickness=2, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.95)
-
-
-class TestDotAnnotator:
-    """Tests for DotAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = DotAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a dot"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = DotAnnotator(
-            color=Color.RED,
-            radius=5,
-            position=Position.CENTER,
-            color_lookup=ColorLookup.INDEX,
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.95)
-
-
-class TestLabelAnnotator:
-    """Tests for LabelAnnotator class"""
-
-    @pytest.mark.parametrize(
-        "border_radius",
-        [
-            pytest.param(0, id="radius-zero"),
-            pytest.param(-3, id="radius-negative"),
-        ],
-    )
-    def test_draw_rounded_rectangle_square_matches_plain_rectangle(
-        self, border_radius: int
-    ) -> None:
-        """Non-positive radius fills the same pixels as a plain rectangle.
-
-        For border_radius < 0: previously raised cv2.error: radius >= 0 in
-        function 'circle'; fast path now silently draws square corners instead.
-        """
-        scene = np.full((100, 120, 3), 9, dtype=np.uint8)
-
-        result = LabelAnnotator.draw_rounded_rectangle(
-            scene=scene.copy(),
-            xyxy=(10, 20, 90, 70),
-            color=(0, 0, 255),
-            border_radius=border_radius,
-        )
-
-        expected = scene.copy()
-        expected[20:71, 10:91] = (0, 0, 255)
-        assert np.array_equal(result, expected)
-
-    def test_draw_rounded_rectangle_clamped_to_zero_acts_as_square(self) -> None:
-        """Positive border_radius clamped to 0 by a degenerate box draws square corners.
-
-        1px-wide box: min(10, 1 // 2) = min(10, 0) = 0 → fast path fires even
-        though the caller passed a positive radius.
-        """
-        scene = np.full((100, 120, 3), 9, dtype=np.uint8)
-
-        result = LabelAnnotator.draw_rounded_rectangle(
-            scene=scene.copy(),
-            xyxy=(10, 20, 11, 70),
-            color=(0, 0, 255),
-            border_radius=10,
-        )
-
-        expected = scene.copy()
-        expected[20:71, 10:12] = (0, 0, 255)
-        assert np.array_equal(result, expected)
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = LabelAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a label"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = LabelAnnotator(color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(
-            scene=test_image.copy(), detections=detections, labels=["test"]
-        )
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.93)
-
-    def test_smart_position_spreads_boxes_once(
-        self, monkeypatch: pytest.MonkeyPatch, test_image: np.ndarray
-    ) -> None:
-        """smart_position should spread labels once per annotate call."""
-        calls = 0
-        original_spread_out_boxes = annotators_core.spread_out_boxes
-
-        def counting_spread_out_boxes(
-            boxes: np.ndarray, *args: object, **kwargs: object
-        ) -> np.ndarray:
-            nonlocal calls
-            calls += 1
-            return original_spread_out_boxes(boxes, *args, **kwargs)
-
-        monkeypatch.setattr(
-            annotators_core, "spread_out_boxes", counting_spread_out_boxes
-        )
-
-        detections = _create_detections(
-            xyxy=[[10, 10, 90, 90], [15, 15, 85, 85]], class_id=[0, 1]
-        )
-        annotator = LabelAnnotator(color_lookup=ColorLookup.INDEX, smart_position=True)
-
-        annotator.annotate(
-            scene=test_image.copy(), detections=detections, labels=["one", "two"]
-        )
-
-        assert calls == 1
-
-
-class TestRichLabelAnnotator:
-    """Tests for RichLabelAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = RichLabelAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a rich label"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = RichLabelAnnotator(color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(
-            scene=test_image.copy(), detections=detections, labels=["test"]
-        )
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.95)
-
-    def test_smart_position_spreads_boxes_once(
-        self, monkeypatch: pytest.MonkeyPatch, test_image: np.ndarray
-    ) -> None:
-        """smart_position should spread rich labels once per annotate call."""
-        calls = 0
-        original_spread_out_boxes = annotators_core.spread_out_boxes
-
-        def counting_spread_out_boxes(
-            boxes: np.ndarray, *args: object, **kwargs: object
-        ) -> np.ndarray:
-            nonlocal calls
-            calls += 1
-            return original_spread_out_boxes(boxes, *args, **kwargs)
-
-        monkeypatch.setattr(
-            annotators_core, "spread_out_boxes", counting_spread_out_boxes
-        )
-
-        detections = _create_detections(
-            xyxy=[[10, 10, 90, 90], [15, 15, 85, 85]], class_id=[0, 1]
-        )
-        annotator = RichLabelAnnotator(
-            color_lookup=ColorLookup.INDEX, smart_position=True
-        )
-
-        annotator.annotate(
-            scene=Image.fromarray(test_image.copy()),
-            detections=detections,
-            labels=["one", "two"],
-        )
-
-        assert calls == 1
-
-
-class TestBlurAnnotator:
-    """Tests for BlurAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = BlurAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, gradient_image):
-        """Test that annotate method correctly blurs a region"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = BlurAnnotator(kernel_size=15)
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
-        assert not np.array_equal(gradient_image, result)
-
-    @pytest.mark.parametrize("bad_size", [0, -1, -10])
-    def test_invalid_kernel_size_raises(self, bad_size):
-        """BlurAnnotator must reject kernel_size < 1 at construction time."""
-        with pytest.raises(ValueError, match="kernel_size must be >= 1"):
-            BlurAnnotator(kernel_size=bad_size)
-
-    def test_annotate_zero_area_bbox_is_skipped(self, test_image):
-        """Zero-area bounding boxes must be silently skipped, not crash."""
-        detections = _create_detections(xyxy=[[10, 10, 10, 50]], class_id=[0])
-        annotator = BlurAnnotator(kernel_size=5)
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-
-class TestPixelateAnnotator:
-    """Tests for PixelateAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = PixelateAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, gradient_image):
-        """Test that annotate method correctly pixelates a region"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = PixelateAnnotator(pixel_size=10)
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
-        assert not np.array_equal(gradient_image, result)
-
-    def test_annotate_bbox_smaller_than_pixel_size_does_not_raise(self):
-        """PixelateAnnotator must not crash when the bbox is smaller than pixel_size.
-
-        Regression test for https://github.com/roboflow/supervision/issues/703:
-        a fixed pixel_size larger than the detection dimensions previously caused
-        an OpenCV assertion error in cv2.resize.
-        """
-        image = np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8)
-        # bbox is 5x5; pixel_size=50 is much larger, triggers the avg-fill fallback
-        detections = _create_detections(xyxy=[[10, 10, 15, 15]], class_id=[0])
-        annotator = PixelateAnnotator(pixel_size=50)
-        result = annotator.annotate(scene=image.copy(), detections=detections)
-        assert result.shape == image.shape
-
-    def test_annotate_grayscale_image_does_not_raise(self):
-        """PixelateAnnotator must work on single-channel (grayscale) images.
-
-        The small-ROI avg-fill branch previously sliced cv2.mean()[:3] into a
-        2-D array, causing a NumPy broadcast error on grayscale frames.
-        """
-        gray = np.random.randint(0, 255, (100, 100), dtype=np.uint8)
-        # Normal-size detection — exercises the resize path on a grayscale frame
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = PixelateAnnotator(pixel_size=10)
-        result = annotator.annotate(scene=gray.copy(), detections=detections)
-        assert result.shape == gray.shape
-
-    def test_annotate_grayscale_image_small_roi_does_not_raise(self):
-        """Grayscale image with bbox smaller than pixel_size uses scalar avg fill.
-
-        Exercises the ndim-aware branch added to the small-ROI fallback.
-        """
-        gray = np.random.randint(0, 255, (100, 100), dtype=np.uint8)
-        detections = _create_detections(xyxy=[[10, 10, 15, 15]], class_id=[0])
-        annotator = PixelateAnnotator(pixel_size=50)
-        result = annotator.annotate(scene=gray.copy(), detections=detections)
-        assert result.shape == gray.shape
-
-    @pytest.mark.parametrize("bad_size", [0, -1, -10])
-    def test_invalid_pixel_size_raises(self, bad_size):
-        """PixelateAnnotator must reject pixel_size < 1 at construction time."""
-        with pytest.raises(ValueError, match="pixel_size must be >= 1"):
-            PixelateAnnotator(pixel_size=bad_size)
-
-    def test_annotate_zero_area_bbox_is_skipped(self, test_image):
-        """Zero-area bounding boxes must be silently skipped, not crash."""
-        detections = _create_detections(xyxy=[[10, 10, 10, 50]], class_id=[0])
-        annotator = PixelateAnnotator(pixel_size=5)
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-
-class TestTriangleAnnotator:
-    """Tests for TriangleAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = TriangleAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a triangle"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = TriangleAnnotator(
-            color=Color.RED, base=20, height=20, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.95)
-
-
-class TestRoundBoxAnnotator:
-    """Tests for RoundBoxAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = RoundBoxAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a round box"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = RoundBoxAnnotator(
-            color=Color.BLUE, thickness=2, roundness=0.5, color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.9)
-
-
-class TestPercentageBarAnnotator:
-    """Tests for PercentageBarAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = PercentageBarAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, test_image):
-        """Test that annotate method correctly draws a percentage bar"""
-        detections = _create_detections(
-            xyxy=[[10, 10, 90, 90]], confidence=[0.75], class_id=[0]
-        )
-        annotator = PercentageBarAnnotator(color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert_image_mostly_same(test_image, result, similarity_threshold=0.93)
-
-
-class TestPositionHelpers:
-    """Tests for helper methods that map `Position` to coordinates."""
-
-    @pytest.mark.parametrize(
-        ("helper", "args"),
-        [
-            pytest.param(
-                PercentageBarAnnotator.calculate_border_coordinates,
-                ((10, 10), (4, 4), cast(Position, "invalid")),
-                id="percentage-bar",
-            ),
-            pytest.param(
-                CropAnnotator.calculate_crop_coordinates,
-                ((10, 10), (4, 4), cast(Position, "invalid")),
-                id="crop",
-            ),
-        ],
-    )
-    def test_unknown_position_raises(
-        self, helper: Any, args: tuple[Any, Any, Any]
-    ) -> None:
-        """Unsupported positions must raise instead of returning None."""
-        with pytest.raises(ValueError, match="Unsupported position"):
-            helper(*args)
-
-
-class TestCropAnnotator:
-    """Tests for CropAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = CropAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self, gradient_image):
-        """Test that annotate method correctly draws a crop"""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = CropAnnotator(border_color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
-        assert not np.array_equal(gradient_image, result)
-
-    def test_annotate_emits_no_deprecation_warning(self, gradient_image):
-        """Internal overlay must not surface the deprecated `overlay_image` warning."""
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]], class_id=[0])
-        annotator = CropAnnotator(border_color_lookup=ColorLookup.INDEX)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            annotator.annotate(scene=gradient_image.copy(), detections=detections)
-        deprecations = [
-            w
-            for w in caught
-            if issubclass(w.category, (DeprecationWarning, FutureWarning))
-        ]
-        assert deprecations == []
-
-    def test_annotate_with_partially_out_of_bounds_detection(self, gradient_image):
-        """Partially-OOB box is clipped and rendered; scene must change."""
-        detections = _create_detections(xyxy=[[-10, -10, 30, 30]], class_id=[0])
-        annotator = CropAnnotator(
-            position=Position.CENTER, border_color_lookup=ColorLookup.INDEX
-        )
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
-        assert result.shape == gradient_image.shape
-        assert not np.array_equal(gradient_image, result)
-
-    def test_annotate_with_fully_out_of_bounds_detection(self, gradient_image):
-        """A box fully outside the scene collapses to zero area and is skipped."""
-        detections = _create_detections(xyxy=[[-50, -50, -10, -10]], class_id=[0])
-        annotator = CropAnnotator(border_color_lookup=ColorLookup.INDEX)
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
-        assert np.array_equal(gradient_image, result)
+    """Tests for BoxCornerAnnotator class."""
 
     @pytest.mark.parametrize(
         "xyxy",
         [
-            pytest.param([-5, 20, 40, 60], id="negative-x-min"),
-            pytest.param([20, -5, 60, 40], id="negative-y-min"),
-            pytest.param([-10, -10, 30, 30], id="negative-x-and-y-min"),
-            pytest.param([60, 20, 140, 60], id="past-right-edge"),
-            pytest.param([-20, -20, 140, 140], id="larger-than-scene"),
+            pytest.param([50, 40, 58, 46], id="shorter-on-both-axes"),
+            pytest.param([50, 40, 58, 90], id="narrow"),
+            pytest.param([50, 40, 100, 46], id="flat"),
+            pytest.param([50.2, 40, 50.9, 60], id="sub-pixel-width"),
         ],
     )
-    def test_annotate_with_box_crossing_scene_border(
-        self, gradient_image, xyxy: list[int]
+    def test_corners_stay_inside_box_shorter_than_corner_length(
+        self, xyxy: list[float]
     ) -> None:
-        """Boxes extending past the scene border are clipped instead of raising"""
+        """Corner lines of a box shorter than `corner_length` stop at its edges."""
+        scene = np.zeros((140, 200, 3), dtype=np.uint8)
         detections = _create_detections(xyxy=[xyxy], class_id=[0])
-        annotator = CropAnnotator()
+        annotator = BoxCornerAnnotator(color=Color.WHITE, thickness=4, corner_length=15)
 
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
+        result = annotator.annotate(scene=scene, detections=detections)
 
-        assert result.shape == gradient_image.shape
+        rows, columns = np.nonzero(result.any(axis=-1))
+        x1, y1, x2, y2 = np.asarray(xyxy).astype(int)
+        half_thickness = 2
+        assert columns.min() >= x1 - half_thickness
+        assert columns.max() <= x2 + half_thickness
+        assert rows.min() >= y1 - half_thickness
+        assert rows.max() <= y2 + half_thickness
 
-    @pytest.mark.parametrize(
-        "xyxy",
-        [
-            pytest.param([150, 150, 200, 200], id="fully-outside"),
-            pytest.param([-50, -50, -10, -10], id="fully-negative"),
-            pytest.param([30, 20, 30, 60], id="zero-width"),
-            pytest.param([30, 30, 30, 30], id="zero-area"),
-        ],
-    )
-    def test_annotate_skips_boxes_empty_after_clipping(
-        self, gradient_image, xyxy: list[int]
-    ) -> None:
-        """Boxes with no visible area are skipped instead of raising cv2.error"""
-        detections = _create_detections(xyxy=[xyxy], class_id=[0])
-        annotator = CropAnnotator()
+    def test_short_box_has_complete_outline(self) -> None:
+        """Short corner segments meet to form the complete box outline."""
+        scene = np.zeros((30, 30, 3), dtype=np.uint8)
+        detections = _create_detections(xyxy=[[5, 7, 13, 13]], class_id=[0])
+        annotator = BoxCornerAnnotator(color=Color.WHITE, thickness=1, corner_length=15)
 
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
+        result = annotator.annotate(scene=scene, detections=detections)
 
-        assert np.array_equal(gradient_image, result)
+        expected = np.zeros_like(scene)
+        expected[7, 5:14] = 255
+        expected[13, 5:14] = 255
+        expected[7:14, 5] = 255
+        expected[7:14, 13] = 255
+        np.testing.assert_array_equal(result, expected)
 
-    def test_annotate_mixed_valid_and_degenerate_boxes(self, gradient_image) -> None:
-        """A degenerate box does not prevent valid boxes from being drawn"""
-        detections = _create_detections(
-            xyxy=[[150, 150, 200, 200], [10, 10, 90, 90]], class_id=[0, 1]
-        )
-        annotator = CropAnnotator()
+    def test_keeps_corner_length_for_box_longer_than_it(self) -> None:
+        """A box longer than `corner_length` keeps full lines and the gap between."""
+        scene = np.zeros((140, 200, 3), dtype=np.uint8)
+        detections = _create_detections(xyxy=[[20, 20, 120, 90]], class_id=[0])
+        annotator = BoxCornerAnnotator(color=Color.WHITE, thickness=1, corner_length=15)
 
-        result = annotator.annotate(scene=gradient_image.copy(), detections=detections)
+        result = annotator.annotate(scene=scene, detections=detections)
 
-        assert not np.array_equal(gradient_image, result)
-
-    def test_annotate_overlapping_crops_sample_from_original_scene(self) -> None:
-        """Later crops must sample the original un-annotated scene.
-
-        box1 is pasted into the region that box2 crops from. Without the
-        source_scene = scene.copy() fix, box2 reads box1's paste value
-        instead of the original pixel — the aliasing regression.
-        """
-        # Arrange: two distinct pixel bands; box1's paste region overlaps box2's crop
-        scene = np.full((80, 80, 3), 50, dtype=np.uint8)
-        scene[0:20, 0:20] = 10  # band A — box1 crops here (value 10)
-        scene[20:40, 20:40] = 200  # band B — box2 crops here; box1 pastes here
-
-        detections = _create_detections(
-            xyxy=[[0, 0, 20, 20], [20, 20, 40, 40]], class_id=[0, 1]
-        )
-        # BOTTOM_RIGHT: each crop is pasted at its (x2, y2) corner.
-        # box1 pastes band A (value 10) at rows 20-39, cols 20-39 — exactly
-        # where box2 will crop.
-        annotator = CropAnnotator(
-            position=Position.BOTTOM_RIGHT,
-            scale_factor=1.0,
-        )
-
-        # Act
-        result = annotator.annotate(scene=scene.copy(), detections=detections)
-
-        # Assert: box2's crop is pasted at rows 40-59, cols 40-59.
-        # Interior (rows 42-57, cols 42-57) avoids the 2-pixel default border
-        # and must equal 200 — the original band B value. Without the fix,
-        # box2 samples 10 from the painted scene instead of 200 from original.
-        interior = result[42:58, 42:58]
-        assert np.all(interior == 200), (
-            f"box2 crop paste region should contain original pixel 200, "
-            f"got {np.unique(interior).tolist()!r}. "
-            "Regression: source_scene must be scene.copy(), not an alias."
-        )
+        top_edge_columns = np.nonzero(result[20].any(axis=-1))[0]
+        expected = np.r_[np.arange(20, 36), np.arange(105, 121)]
+        np.testing.assert_array_equal(top_edge_columns, expected)
 
 
-class TestIconAnnotator:
-    """Tests for IconAnnotator class"""
-
-    def test_annotate_emits_no_deprecation_warning(self, test_image, tmp_path):
-        """Internal overlay must not surface the deprecated `overlay_image` warning."""
-        icon_path = str(tmp_path / "icon.png")
-        icon = np.full((20, 20, 4), (0, 255, 0, 255), dtype=np.uint8)
-        cv2.imwrite(icon_path, icon)
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]], class_id=[0])
-        annotator = IconAnnotator()
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            annotator.annotate(
-                scene=test_image.copy(), detections=detections, icon_path=icon_path
-            )
-        deprecations = [
-            w
-            for w in caught
-            if issubclass(w.category, (DeprecationWarning, FutureWarning))
-        ]
-        assert deprecations == []
-
-    def test_icon_cache_is_shared_by_path_and_resolution(
-        self, monkeypatch, test_image, tmp_path
-    ):
-        """Equal path/resolution icon loads are cached across annotator instances."""
-        icon_path = str(tmp_path / "icon.png")
-        icon = np.full((20, 20, 4), (0, 255, 0, 255), dtype=np.uint8)
-        cv2.imwrite(icon_path, icon)
-        detections = _create_detections(xyxy=[[20, 20, 60, 60]], class_id=[0])
-        imread_calls = 0
-        original_imread = cv2.imread
-
-        def count_imread(path, flags):
-            nonlocal imread_calls
-            imread_calls += 1
-            return original_imread(path, flags)
-
-        monkeypatch.setattr(cv2, "imread", count_imread)
-
-        for _ in range(2):
-            IconAnnotator(icon_resolution_wh=(16, 16)).annotate(
-                scene=test_image.copy(), detections=detections, icon_path=icon_path
-            )
-
-        assert imread_calls == 1
-
-
-class TestBackgroundOverlayAnnotator:
-    """Tests for BackgroundOverlayAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections = Detections.empty()
-        annotator = BackgroundOverlayAnnotator()
-        result = annotator.annotate(scene=test_image.copy(), detections=detections)
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection(self):
-        """Test that annotate method correctly draws background overlay"""
-        image = np.ones((100, 100, 3), dtype=np.uint8) * 255
-        detections = _create_detections(xyxy=[[10, 10, 90, 90]])
-        annotator = BackgroundOverlayAnnotator(color=Color.BLACK, opacity=0.5)
-        result = annotator.annotate(scene=image.copy(), detections=detections)
-        assert not np.array_equal(image, result)
-
-    @pytest.mark.parametrize(
-        ("xyxy", "inside_xy", "outside_xy"),
-        [
-            pytest.param([-5, 20, 40, 60], (20, 30), (60, 80), id="crosses-left-edge"),
-            pytest.param([20, -5, 60, 40], (30, 20), (80, 60), id="crosses-top-edge"),
-            pytest.param(
-                [-10, -10, 40, 40], (20, 20), (70, 70), id="crosses-both-edges"
-            ),
-        ],
-    )
-    def test_annotate_preserves_detection_crossing_scene_border(
-        self, xyxy: list[int], inside_xy: tuple[int, int], outside_xy: tuple[int, int]
-    ) -> None:
-        """The visible part of a box crossing the border keeps original pixels"""
-        image = np.full((100, 100, 3), 200, dtype=np.uint8)
-        detections = _create_detections(xyxy=[xyxy])
-        annotator = BackgroundOverlayAnnotator(color=Color.BLACK, opacity=0.5)
-
-        result = annotator.annotate(scene=image.copy(), detections=detections)
-
-        x_in, y_in = inside_xy
-        x_out, y_out = outside_xy
-        assert np.array_equal(result[y_in, x_in], np.array([200, 200, 200]))
-        assert np.array_equal(result[y_out, x_out], np.array([100, 100, 100]))
-
-    def test_annotate_fully_out_negative_box_does_not_corrupt(self) -> None:
-        """Both-negative OOB box must not restore an in-bounds region via wrap-around"""
-        image = np.full((100, 100, 3), 200, dtype=np.uint8)
-        detections = _create_detections(xyxy=[[-30, -30, -5, -5]])
-        annotator = BackgroundOverlayAnnotator(color=Color.BLACK, opacity=0.5)
-
-        result = annotator.annotate(scene=image.copy(), detections=detections)
-
-        assert np.array_equal(result[80, 80], np.array([100, 100, 100]))
-
-    def test_annotate_force_box_preserves_detection_crossing_scene_border(self):
-        """force_box with a border-crossing box keeps the visible detection region"""
-        image = np.full((100, 100, 3), 200, dtype=np.uint8)
-        mask = np.zeros((100, 100), dtype=bool)
-        mask[20:60, 0:40] = True
-        detections = _create_detections(xyxy=[[-5, 20, 40, 60]], mask=[mask])
-        annotator = BackgroundOverlayAnnotator(
-            color=Color.BLACK, opacity=0.5, force_box=True
-        )
-
-        result = annotator.annotate(scene=image.copy(), detections=detections)
-
-        assert np.array_equal(result[30, 20], np.array([200, 200, 200]))
-        assert np.array_equal(result[80, 60], np.array([100, 100, 100]))
-
-    def test_annotate_with_fully_out_of_bounds_detection(self):
-        """A box fully outside the scene leaves the whole scene tinted"""
-        image = np.full((100, 100, 3), 200, dtype=np.uint8)
-        detections = _create_detections(xyxy=[[150, 150, 200, 200]])
-        annotator = BackgroundOverlayAnnotator(color=Color.BLACK, opacity=0.5)
-
-        result = annotator.annotate(scene=image.copy(), detections=detections)
-
-        assert np.all(result == 100)
-
-    def test_annotate_uint8_mask_matches_bool_mask(self):
-        """Test that uint8 and bool masks produce identical overlays."""
-        image = np.ones((100, 100, 3), dtype=np.uint8) * 255
-        mask = np.zeros((100, 100), dtype=bool)
-        mask[10:90, 10:90] = True
-
-        detections_bool = _create_detections(xyxy=[[10, 10, 90, 90]], mask=[mask])
-        detections_uint8 = _create_detections(xyxy=[[10, 10, 90, 90]], mask=[mask])
-        detections_uint8.mask = detections_uint8.mask.astype(np.uint8)
-
-        annotator = BackgroundOverlayAnnotator(color=Color.BLACK, opacity=0.5)
-        result_bool = annotator.annotate(scene=image.copy(), detections=detections_bool)
-        result_uint8 = annotator.annotate(
-            scene=image.copy(), detections=detections_uint8
-        )
-        assert np.array_equal(result_bool, result_uint8)
-
-
-class TestComparisonAnnotator:
-    """Tests for ComparisonAnnotator class"""
-
-    def test_annotate_with_no_detections(self, test_image):
-        """Test that annotate method returns unmodified image when no detections"""
-        detections1 = Detections.empty()
-        detections2 = Detections.empty()
-        annotator = ComparisonAnnotator()
-        result = annotator.annotate(
-            scene=test_image.copy(), detections_1=detections1, detections_2=detections2
-        )
-        assert np.array_equal(test_image, result)
-
-    def test_annotate_with_single_detection_each(self):
-        """Test that annotate method correctly compares two detections"""
-        image = np.ones((100, 100, 3), dtype=np.uint8) * 255
-        detections1 = _create_detections(xyxy=[[10, 10, 50, 50]])
-        detections2 = _create_detections(xyxy=[[30, 30, 70, 70]])
-        annotator = ComparisonAnnotator()
-        result = annotator.annotate(
-            scene=image.copy(), detections_1=detections1, detections_2=detections2
-        )
-        assert not np.array_equal(image, result)
+@pytest.mark.parametrize(
+    ("helper", "args"),
+    [
+        pytest.param(
+            PercentageBarAnnotator.calculate_border_coordinates,
+            ((10, 10), (4, 4), cast(Position, "invalid")),
+            id="percentage-bar",
+        ),
+        pytest.param(
+            CropAnnotator.calculate_crop_coordinates,
+            ((10, 10), (4, 4), cast(Position, "invalid")),
+            id="crop",
+        ),
+    ],
+)
+def test_position_helpers_unknown_position_raises(
+    helper: Any, args: tuple[Any, Any, Any]
+) -> None:
+    """Unsupported positions must raise instead of returning None."""
+    with pytest.raises(ValueError, match="Unsupported position"):
+        helper(*args)
 
 
 class TestTraceAnnotatorReset:
     """Tests for TraceAnnotator.reset() clearing accumulated trace history."""
 
     def test_reset_empties_trace_buffers(self, test_image: np.ndarray) -> None:
-        """reset() must clear the underlying Trace buffers to their empty state."""
+        """Reset() must clear the underlying Trace buffers to their empty state."""
         annotator = TraceAnnotator(trace_length=10)
         detections = _create_detections(
             xyxy=[[10, 10, 30, 30]], class_id=[1], tracker_id=[7]
@@ -1783,14 +1095,13 @@ class TestTraceAnnotatorReset:
     def test_reset_matches_fresh_annotator(self, test_image: np.ndarray) -> None:
         """After reset() a reused annotator must render identically to a fresh one.
 
-        The two streams reuse the same ``tracker_id`` but follow spatially
-        distinct paths. If reset were a no-op, ``Trace.get`` would return the
-        first stream's points concatenated with the second's and draw a spurious
-        polyline bridging the two paths; only a genuine reset leaves solely the
-        second stream's points, so byte-equality with a never-used annotator can
-        hold only when the prior history was actually discarded. ``trace_length``
-        is large enough that no windowing prunes away the stale points that a
-        broken reset would leave behind.
+        The two streams reuse the same ``tracker_id`` but follow spatially distinct
+        paths. If reset were a no-op, ``Trace.get`` would return the first stream's
+        points concatenated with the second's and draw a spurious polyline bridging the
+        two paths; only a genuine reset leaves solely the second stream's points, so
+        byte-equality with a never-used annotator can hold only when the prior history
+        was actually discarded. ``trace_length`` is large enough that no windowing
+        prunes away the stale points that a broken reset would leave behind.
         """
         first_stream = [
             _create_detections(
@@ -1828,30 +1139,46 @@ class TestTraceAnnotatorReset:
 class TestTraceAnnotatorSmoothStationary:
     """Regression tests for TraceAnnotator(smooth=True) on stationary tracker ids."""
 
-    def test_stationary_tracker_does_not_crash_spline_fit(self, test_image):
-        """
-        When the same tracker stays at an identical anchor point for several
-        frames the trace buffer accumulates duplicate points. `scipy.splprep`
-        rejects a zero-length input curve with `ValueError: Invalid inputs.`,
-        so the annotator must survive this input without raising.
-        """
+    @pytest.mark.parametrize(
+        ("smooth", "xyxy", "tracker_id", "frame_count"),
+        [
+            # Identical anchors fill the trace buffer with duplicate points, and
+            # `scipy.splprep` rejects a zero-length curve with
+            # `ValueError: Invalid inputs.`
+            pytest.param(True, [100, 100, 120, 120], 42, 6, id="smooth-stationary"),
+            # With len(xy) == 1 the drawing guard skips cv2.polylines; the dedup path
+            # runs on an empty np.diff result.
+            pytest.param(True, [50, 50, 70, 70], 1, 1, id="smooth-single-frame"),
+            # Regression guard: smoothing refactor must not alter smooth=False path.
+            pytest.param(False, [100, 100, 120, 120], 42, 6, id="raw-stationary"),
+        ],
+    )
+    def test_fixed_position_track_keeps_scene_shape(
+        self,
+        test_image: np.ndarray,
+        smooth: bool,
+        xyxy: list[int],
+        tracker_id: int,
+        frame_count: int,
+    ) -> None:
+        """Track held at one anchor annotates without crashing, smoothed or not."""
         detections = _create_detections(
-            xyxy=[[100, 100, 120, 120]],
-            class_id=[1],
-            tracker_id=[42],
+            xyxy=[xyxy], class_id=[1], tracker_id=[tracker_id]
         )
-        annotator = TraceAnnotator(smooth=True, trace_length=10)
+        annotator = TraceAnnotator(smooth=smooth, trace_length=10)
         scene = test_image.copy()
-        for _ in range(6):
+        for _ in range(frame_count):
             scene = annotator.annotate(scene=scene, detections=detections)
         assert scene.shape == test_image.shape
 
-    def test_smooth_trace_still_renders_for_moving_tracker(self, test_image):
+    def test_smooth_trace_still_renders_for_moving_tracker(
+        self, test_image: np.ndarray
+    ) -> None:
         """Moving tracker must produce a spline trace distinct from the raw polyline.
 
-        Compares smooth=True output against smooth=False for the same movement
-        path to confirm the smoothing path is actually exercised (not just that
-        some pixels changed).
+        Compares smooth=True output against smooth=False for the same movement path to
+        confirm the smoothing path is actually exercised (not just that some pixels
+        changed).
         """
         smooth_annotator = TraceAnnotator(smooth=True, trace_length=10, thickness=2)
         raw_annotator = TraceAnnotator(smooth=False, trace_length=10, thickness=2)
@@ -1876,15 +1203,14 @@ class TestTraceAnnotatorSmoothStationary:
     @pytest.mark.parametrize(
         "unique_positions",
         [1, 2, 3, 4],
-        ids=["1_unique", "2_unique", "3_unique", "4_unique"],
     )
     def test_smooth_does_not_crash_for_unique_point_counts(
-        self, test_image, unique_positions
-    ):
-        """smooth=True must not crash for any unique-position count from 1 to 4.
+        self, test_image: np.ndarray, unique_positions: int
+    ) -> None:
+        """Smooth=True must not crash for any unique-position count from 1 to 4.
 
-        Each position is repeated twice to simulate brief holds between moves.
-        Covers the boundary at len(unique_xy) == 4 where splprep first fires.
+        Each position is repeated twice to simulate brief holds between moves. Covers
+        the boundary at len(unique_xy) == 4 where splprep first fires.
         """
         annotator = TraceAnnotator(smooth=True, trace_length=10, thickness=2)
         scene = test_image.copy()
@@ -1900,8 +1226,8 @@ class TestTraceAnnotatorSmoothStationary:
         assert scene.shape == test_image.shape
 
     def test_smooth_fallback_matches_raw_when_fewer_than_four_unique_points(
-        self, test_image
-    ):
+        self, test_image: np.ndarray
+    ) -> None:
         """With <4 unique positions smooth=True output must match smooth=False.
 
         Verifies the dedup-then-fallback path: when unique_xy has ≤3 points,
@@ -1927,33 +1253,591 @@ class TestTraceAnnotatorSmoothStationary:
                 )
         assert np.array_equal(scene_smooth, scene_raw)
 
-    def test_smooth_true_single_frame_does_not_crash(self, test_image):
-        """A single annotate() call with smooth=True must not crash.
 
-        When len(xy) == 1 the drawing guard skips cv2.polylines entirely;
-        the dedup path runs safely on an empty np.diff result.
-        """
+class TestTraceAnnotatorEmptyDetections:
+    """Tests for TraceAnnotator on frames in which nothing was detected."""
+
+    def test_empty_detections_annotate_without_raising(
+        self, test_image: np.ndarray
+    ) -> None:
+        """A frame that detected nothing is not a missing-tracker error."""
+        annotator = TraceAnnotator()
         detections = _create_detections(
-            xyxy=[[50, 50, 70, 70]],
-            class_id=[1],
-            tracker_id=[1],
+            xyxy=[[10, 10, 30, 30]], class_id=[0], tracker_id=[1]
         )
-        annotator = TraceAnnotator(smooth=True, trace_length=10)
-        scene = annotator.annotate(scene=test_image.copy(), detections=detections)
+        annotator.annotate(scene=test_image.copy(), detections=detections)
+
+        scene = annotator.annotate(
+            scene=test_image.copy(), detections=Detections.empty()
+        )
+
         assert scene.shape == test_image.shape
 
-    def test_smooth_false_stationary_tracker_does_not_crash(self, test_image):
-        """smooth=False with a stationary tracker must not crash (regression guard).
+    def test_empty_detections_leave_scene_untouched(
+        self, test_image: np.ndarray
+    ) -> None:
+        """With nothing to trace there is nothing to draw."""
+        annotator = TraceAnnotator()
 
-        Ensures the refactor did not accidentally alter the smooth=False code path.
-        """
-        detections = _create_detections(
-            xyxy=[[100, 100, 120, 120]],
-            class_id=[1],
-            tracker_id=[42],
+        scene = annotator.annotate(
+            scene=test_image.copy(), detections=Detections.empty()
         )
-        annotator = TraceAnnotator(smooth=False, trace_length=10)
-        scene = test_image.copy()
-        for _ in range(6):
-            scene = annotator.annotate(scene=scene, detections=detections)
+
+        assert np.array_equal(scene, test_image)
+
+    def test_empty_detections_advance_trace_window(
+        self, test_image: np.ndarray
+    ) -> None:
+        """An empty frame counts toward trace_length like any other frame."""
+        annotator = TraceAnnotator()
+
+        annotator.annotate(scene=test_image.copy(), detections=Detections.empty())
+
+        assert annotator.trace.current_frame_id == 1
+
+    def test_populated_detections_without_tracker_id_still_raise(
+        self, test_image: np.ndarray
+    ) -> None:
+        """Forgetting to plug in a tracker remains an error worth reporting."""
+        annotator = TraceAnnotator()
+        detections = _create_detections(xyxy=[[10, 10, 30, 30]], class_id=[0])
+
+        with pytest.raises(ValueError, match="tracker_id"):
+            annotator.annotate(scene=test_image.copy(), detections=detections)
+
+    def test_center_of_mass_position_annotates_empty_detections_without_raising(
+        self, test_image: np.ndarray
+    ) -> None:
+        """`CENTER_OF_MASS` must not demand a mask from an empty batch.
+
+        `Position.CENTER_OF_MASS` normally requires a detection mask, but an empty frame
+        carries no anchors to compute, so `annotate` must not raise even though
+        `TraceAnnotator` was configured for that anchor.
+        """
+        annotator = TraceAnnotator(position=Position.CENTER_OF_MASS)
+
+        scene = annotator.annotate(
+            scene=test_image.copy(), detections=Detections.empty()
+        )
+
         assert scene.shape == test_image.shape
+
+    def test_track_reappearing_after_long_gap_drops_its_stale_trail(
+        self, test_image: np.ndarray
+    ) -> None:
+        """Points older than trace_length elapsed frames are pruned on reappearance.
+
+        Mirrors `TestTraceEmptyFrames.
+        test_track_reappearing_after_long_gap_drops_its_stale_trail` in
+        `tests/annotators/test_utils.py`, but drives the scenario through the
+        public `annotate()` entry point instead of calling `Trace.put`
+        directly, so the annotator-level integration path is covered too.
+        """
+        annotator = TraceAnnotator(trace_length=3)
+        for x in (10, 20, 30):
+            annotator.annotate(
+                scene=test_image.copy(),
+                detections=_create_detections(
+                    xyxy=[[x, 0, x + 5, 5]], class_id=[0], tracker_id=[1]
+                ),
+            )
+        for _ in range(5):
+            annotator.annotate(scene=test_image.copy(), detections=Detections.empty())
+
+        annotator.annotate(
+            scene=test_image.copy(),
+            detections=_create_detections(
+                xyxy=[[90, 0, 95, 5]], class_id=[0], tracker_id=[1]
+            ),
+        )
+
+        assert np.array_equal(
+            annotator.trace.get(tracker_id=1), np.array([[92.5, 2.5]])
+        )
+
+
+@pytest.mark.parametrize(
+    "annotator_factory",
+    [
+        pytest.param(LabelAnnotator, id="label-text"),
+        pytest.param(RichLabelAnnotator, id="rich-label-text"),
+        pytest.param(partial(DotAnnotator, outline_thickness=2), id="dot-outline"),
+        pytest.param(
+            partial(TriangleAnnotator, outline_thickness=2), id="triangle-outline"
+        ),
+    ],
+)
+def test_pending_track_greys_only_the_main_color(
+    annotator_factory: Callable[..., Any], test_image: np.ndarray
+) -> None:
+    """A pending track keeps its label text and outline colors on the grey fill."""
+    detections = _create_detections(
+        xyxy=[[20, 40, 80, 90]], class_id=[0], tracker_id=[PENDING_TRACK_ID]
+    )
+    grey_annotator = annotator_factory(
+        color=PENDING_TRACK_COLOR, color_lookup=ColorLookup.INDEX
+    )
+    expected = grey_annotator.annotate(scene=test_image.copy(), detections=detections)
+    annotator = annotator_factory(color_lookup=ColorLookup.TRACK)
+
+    result = annotator.annotate(scene=test_image.copy(), detections=detections)
+
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("annotator_factory", "color_argument"),
+    [
+        pytest.param(LabelAnnotator, "text_color", id="label-text"),
+        pytest.param(RichLabelAnnotator, "text_color", id="rich-label-text"),
+        pytest.param(
+            partial(DotAnnotator, outline_thickness=2),
+            "outline_color",
+            id="dot-outline",
+        ),
+        pytest.param(
+            partial(TriangleAnnotator, outline_thickness=2),
+            "outline_color",
+            id="triangle-outline",
+        ),
+    ],
+)
+def test_pending_track_accepts_empty_secondary_palette(
+    annotator_factory: Callable[..., Any], color_argument: str, test_image: np.ndarray
+) -> None:
+    """An empty secondary palette retains the pending-track grey fallback."""
+    detections = _create_detections(
+        xyxy=[[20, 40, 80, 90]], class_id=[0], tracker_id=[PENDING_TRACK_ID]
+    )
+    expected_annotator = annotator_factory(
+        color=PENDING_TRACK_COLOR,
+        color_lookup=ColorLookup.INDEX,
+        **{color_argument: PENDING_TRACK_COLOR},
+    )
+    expected = expected_annotator.annotate(
+        scene=test_image.copy(), detections=detections
+    )
+    annotator = annotator_factory(
+        color_lookup=ColorLookup.TRACK, **{color_argument: ColorPalette(colors=[])}
+    )
+
+    result = annotator.annotate(scene=test_image.copy(), detections=detections)
+
+    np.testing.assert_array_equal(result, expected)
+
+
+class TestTraceAnnotatorPendingTracks:
+    """Tests for frames that carry negative tracker IDs."""
+
+    def test_rejects_lookup_not_sized_to_original_detections(
+        self, test_image: np.ndarray
+    ) -> None:
+        """A lookup cannot become valid only after pending tracks are removed."""
+        annotator = TraceAnnotator()
+        detections = _create_detections(
+            xyxy=[[0, 0, 10, 10], [40, 40, 60, 60]],
+            class_id=[0, 0],
+            tracker_id=[-1, 7],
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="Length of color lookup 1 does not match length of detections 2",
+        ):
+            annotator.annotate(
+                scene=test_image.copy(),
+                detections=detections,
+                custom_color_lookup=np.array([1]),
+            )
+
+    def test_custom_color_lookup_stays_aligned_when_track_is_pending(
+        self, test_image: np.ndarray
+    ) -> None:
+        """Only confirmed tracks enter history and draw in their assigned colour."""
+        palette = ColorPalette.from_hex(["#ff0000", "#00ff00", "#0000ff"])
+        annotator = TraceAnnotator(color=palette, thickness=1)
+        custom_color_lookup = np.array([0, 1, 2])
+        annotator.annotate(
+            scene=test_image.copy(),
+            detections=_create_detections(
+                xyxy=[[0, 0, 10, 10], [0, 20, 10, 30], [40, 40, 60, 60]],
+                class_id=[0, 0, 0],
+                tracker_id=[-2, -1, 0],
+            ),
+            custom_color_lookup=custom_color_lookup,
+        )
+
+        scene = annotator.annotate(
+            scene=test_image.copy(),
+            detections=_create_detections(
+                xyxy=[[20, 0, 30, 10], [20, 20, 30, 30], [60, 40, 80, 60]],
+                class_id=[0, 0, 0],
+                tracker_id=[-2, -1, 0],
+            ),
+            custom_color_lookup=custom_color_lookup,
+        )
+
+        expected = test_image.copy()
+        expected[50, 50:71] = Color.BLUE.as_bgr()
+        np.testing.assert_array_equal(annotator.trace.tracker_id, [0, 0])
+        np.testing.assert_array_equal(scene, expected)
+
+    def test_ignores_negative_ids_held_in_object_arrays(
+        self, test_image: np.ndarray
+    ) -> None:
+        """A negative number in an object array is unconfirmed like any other."""
+        annotator = TraceAnnotator(thickness=1)
+        for xyxy in (
+            [[0, 0, 10, 10], [40, 40, 60, 60]],
+            [[0, 0, 10, 10], [60, 40, 80, 60]],
+        ):
+            detections = _create_detections(
+                xyxy=xyxy, class_id=[0, 0], tracker_id=[-2, 7]
+            )
+            detections.tracker_id = np.array([-2, 7], dtype=object)
+            annotator.annotate(scene=test_image.copy(), detections=detections)
+
+        np.testing.assert_array_equal(annotator.trace.tracker_id, [7, 7])
+
+    def test_index_color_lookup_keeps_input_row_of_confirmed_track(
+        self, test_image: np.ndarray
+    ) -> None:
+        """A confirmed track keeps the palette entry of its row in the input."""
+        palette = ColorPalette.from_hex(["#ff0000", "#00ff00"])
+        annotator = TraceAnnotator(
+            color=palette, color_lookup=ColorLookup.INDEX, thickness=1
+        )
+        annotator.annotate(
+            scene=test_image.copy(),
+            detections=_create_detections(
+                xyxy=[[0, 0, 10, 10], [40, 40, 60, 60]],
+                class_id=[0, 0],
+                tracker_id=[-2, 7],
+            ),
+        )
+
+        scene = annotator.annotate(
+            scene=test_image.copy(),
+            detections=_create_detections(
+                xyxy=[[0, 0, 10, 10], [60, 40, 80, 60]],
+                class_id=[0, 0],
+                tracker_id=[-2, 7],
+            ),
+        )
+
+        assert tuple(scene[50, 60]) == palette.by_idx(1).as_bgr()
+
+
+class TestAnnotatorRoiAndStripOptimizations:
+    """Tests covering ROI blending, strip halo, trace caching, and heatmap LUT."""
+
+    def test_halo_empty_mask_keeps_scene_unchanged(self) -> None:
+        """An empty detection mask leaves every scene pixel unchanged."""
+        scene = np.full((130, 8, 3), 42, dtype=np.uint8)
+        detections = Detections(
+            xyxy=np.array([[0, 0, 1, 1]], dtype=np.float32),
+            mask=np.zeros((1, 130, 8), dtype=bool),
+            class_id=np.array([0]),
+        )
+
+        result = HaloAnnotator(kernel_size=3).annotate(scene.copy(), detections)
+
+        np.testing.assert_array_equal(result, scene)
+
+    def test_heatmap_accumulates_across_frames(self) -> None:
+        """Repeated frames add heat to the same positions."""
+        annotator = HeatMapAnnotator(radius=2)
+        detections = _create_detections(xyxy=[[3, 3, 7, 7]])
+        first = np.zeros((12, 12, 3), dtype=np.uint8)
+        annotator.annotate(first.copy(), detections)
+        assert annotator.heat_mask is not None
+        previous = annotator.heat_mask.copy()
+        assert previous[7, 5] == 1
+
+        annotator.annotate(first.copy(), detections)
+
+        np.testing.assert_array_equal(annotator.heat_mask, previous * 2)
+
+    @pytest.mark.parametrize(
+        ("shape", "center", "edge"),
+        [
+            pytest.param((12, 12), 86, 75, id="gray"),
+            pytest.param((12, 12, 3), [88, 37, 13], [236, 183, 161], id="bgr"),
+        ],
+    )
+    def test_heatmap_blends_only_heat_pixels(
+        self, shape: tuple[int, ...], center: int | list[int], edge: int | list[int]
+    ) -> None:
+        """Heat pixels blend at the given opacity; the rest of the scene is kept."""
+        # Heat is a radius-2 disc centred on the box's bottom-center anchor (x=5, y=7).
+        scene = (np.arange(np.prod(shape)) % 251).astype(np.uint8).reshape(shape)
+        detections = _create_detections(xyxy=[[3, 3, 7, 7]])
+
+        result = HeatMapAnnotator(radius=2, opacity=0.3).annotate(
+            scene.copy(), detections
+        )
+
+        changed = np.atleast_3d(result != scene).any(axis=-1)
+        rows, columns = np.ogrid[:12, :12]
+        disc = (rows - 7) ** 2 + (columns - 5) ** 2 <= 2**2
+        np.testing.assert_array_equal(changed, disc)
+        assert result[7, 5].tolist() == center
+        assert result[6, 4].tolist() == edge
+
+    def test_heatmap_resets_on_resolution_change(self) -> None:
+        """A new frame size starts a fresh heat mask."""
+        annotator = HeatMapAnnotator(radius=2)
+        detections = _create_detections(xyxy=[[3, 3, 7, 7]])
+        annotator.annotate(np.zeros((12, 12, 3), dtype=np.uint8), detections)
+        assert annotator.heat_mask is not None
+        previous = annotator.heat_mask.copy()
+        assert previous[7, 5] == 1
+
+        annotator.annotate(np.zeros((14, 14, 3), dtype=np.uint8), detections)
+
+        np.testing.assert_array_equal(annotator.heat_mask[:12, :12], previous)
+        assert annotator.heat_mask.shape == (14, 14)
+
+    @pytest.mark.parametrize("channels", [3, 4])
+    def test_halo_annotator_spans_multiple_strips_with_empty_middle(
+        self, channels: int
+    ) -> None:
+        """HaloAnnotator draws top and bottom strips and skips empty middle rows."""
+        scene = np.full((160, 80, channels), 100, dtype=np.uint8)
+        if channels == 4:
+            scene[:, :, 3] = 255
+        masks = np.zeros((2, 160, 80), dtype=bool)
+        masks[0, 10:25, 10:25] = True
+        masks[1, 130:145, 50:65] = True
+        detections = Detections(
+            xyxy=np.array([[10, 10, 25, 25], [50, 130, 65, 145]], dtype=np.float32),
+            mask=masks,
+            class_id=np.array([0, 1]),
+        )
+
+        result = HaloAnnotator(kernel_size=5).annotate(
+            scene=scene.copy(), detections=detections
+        )
+
+        assert np.array_equal(result[10:25, 10:25], scene[10:25, 10:25])
+        assert not np.array_equal(result[7:28, 7:28], scene[7:28, 7:28])
+        assert not np.array_equal(result[127:148, 47:68], scene[127:148, 47:68])
+        assert np.array_equal(result[64:96, :], scene[64:96, :])
+
+    def test_halo_strip_blend_preserves_uint8_rounding(self) -> None:
+        """The halo preserves the original operation order before truncation."""
+        scene = np.full((9, 9), 8, dtype=np.uint8)
+        mask = np.zeros((1, 9, 9), dtype=bool)
+        mask[0, 4, 4] = True
+        detections = Detections(
+            xyxy=np.array([[4, 4, 4, 4]], dtype=float),
+            mask=mask,
+            class_id=np.array([0]),
+        )
+        annotator = HaloAnnotator(Color(27, 27, 27), opacity=0.8, kernel_size=3)
+
+        result = annotator.annotate(scene=scene, detections=detections)
+
+        assert result[4, 5] == 3
+
+    @pytest.mark.parametrize("width", [16, 17, 31, 32, 33])
+    def test_heatmap_matches_full_frame_hsv_at_vector_boundaries(
+        self, width: int
+    ) -> None:
+        """Heat colors match the active backend at different frame widths."""
+        scene = np.zeros((3, width, 3), dtype=np.uint8)
+        annotator = HeatMapAnnotator(opacity=1, low_hue=180, kernel_size=None)
+        heat = np.full((3, width), 179, dtype=np.float32)
+        heat[0, 0] = 180
+        annotator.heat_mask = heat
+        hsv = np.full_like(scene, 255)
+        hsv[..., 0] = 1
+        hsv[0, 0, 0] = 0
+        expected = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+        result = annotator.annotate(scene=scene, detections=Detections.empty())
+
+        np.testing.assert_array_equal(result, expected)
+
+    def test_trace_annotator_smooth_spline_cache_updates_as_track_moves(self) -> None:
+        """TraceAnnotator smooth mode skips mask copies and updates spline caches."""
+        scene = np.zeros((120, 120, 3), dtype=np.uint8)
+        annotator = TraceAnnotator(trace_length=10, smooth=True)
+        spline_points = []
+        with patch.object(
+            Detections,
+            "__getitem__",
+            autospec=True,
+            side_effect=AssertionError("mask rows copied"),
+        ):
+            for step in range(5):
+                x = 10 + step * 20
+                y = 20 + (step % 2) * 30
+                mask = np.zeros((2, 120, 120), dtype=bool)
+                mask[0, y : y + 10, x : x + 10] = True
+                mask[1, 3:8, 3:8] = True
+                det = Detections(
+                    xyxy=np.array(
+                        [[x, y, x + 10, y + 10], [3, 3, 8, 8]], dtype=np.float32
+                    ),
+                    mask=mask,
+                    class_id=np.array([0, 0]),
+                    tracker_id=np.array([1, PENDING_TRACK_ID]),
+                )
+
+                annotated = annotator.annotate(scene=scene.copy(), detections=det)
+
+                cache_key, points = annotator._spline_cache[1]
+                assert cache_key == annotator.trace.get(tracker_id=1).tobytes()
+                spline_points.append(points.copy())
+
+        assert not np.array_equal(spline_points[3], spline_points[4])
+        assert np.any(annotated)
+        assert len(annotator.trace.get(tracker_id=1)) == 5
+        assert len(annotator.trace.get(tracker_id=PENDING_TRACK_ID)) == 0
+
+    def test_heatmap_annotator_lut_matches_cvtcolor_for_all_hues(self) -> None:
+        """Cached block and tail HSV-to-BGR LUTs match cv2.cvtColor for every hue."""
+        hues = np.arange(256, dtype=np.uint8)
+        hsv_block = np.full((1, 256, 3), 255, dtype=np.uint8)
+        hsv_block[0, :, 0] = hues
+        expected_block = cv2.cvtColor(hsv_block, cv2.COLOR_HSV2BGR)[0]
+        hsv_tail = np.full((256, 1, 3), 255, dtype=np.uint8)
+        hsv_tail[:, 0, 0] = hues
+        expected_tail = cv2.cvtColor(hsv_tail, cv2.COLOR_HSV2BGR)[:, 0]
+
+        actual_block, actual_tail = _heatmap_hsv_to_bgr_luts()
+
+        np.testing.assert_array_equal(actual_block, expected_block)
+        np.testing.assert_array_equal(actual_tail, expected_tail)
+
+    def test_heatmap_exact_hue_and_non_block_width_parity(self) -> None:
+        """Preserve float32 hue rounding (153/225) and trailing-column HSV parity."""
+        width, height = 33, 6
+        scene = np.full((height, width, 3), 20, dtype=np.uint8)
+        annotator = HeatMapAnnotator(opacity=1.0, kernel_size=None)
+        heat = np.zeros((height, width), dtype=np.float32)
+        heat[2, 5] = 153.0
+        heat[2, 32] = 223.2  # maps to hue 1 on column 32 (scalar tail)
+        heat[4, 10] = 225.0
+        annotator.heat_mask = heat.copy()
+
+        expected_hue = (125 - heat / heat.max() * 125).astype(np.uint8)
+        hsv = np.full((height, width, 3), 255, dtype=np.uint8)
+        hsv[..., 0] = expected_hue
+        expected_bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        expected_scene = scene.copy()
+        expected_scene[heat > 0] = expected_bgr[heat > 0]
+
+        result = annotator.annotate(scene=scene.copy(), detections=Detections.empty())
+
+        assert expected_hue[2, 5] == 40
+        np.testing.assert_array_equal(result, expected_scene)
+
+    def test_trace_annotator_preserves_obb_anchors_with_pending_tracks(self) -> None:
+        """Confirmed tracks keep oriented-box anchors when pending tracks coexist."""
+        obb_corners = np.array(
+            [
+                [[0, 0], [10, 0], [10, 10], [0, 10]],
+                [[50, 20], [90, 40], [70, 80], [30, 60]],
+            ],
+            dtype=np.float32,
+        )
+        detections = Detections(
+            xyxy=np.array([[0, 0, 10, 10], [30, 20, 90, 80]], dtype=np.float32),
+            class_id=np.array([0, 0]),
+            tracker_id=np.array([-1, 7]),
+            data={ORIENTED_BOX_COORDINATES: obb_corners},
+        )
+        confirmed_only = Detections(
+            xyxy=np.array([[30, 20, 90, 80]], dtype=np.float32),
+            class_id=np.array([0]),
+            tracker_id=np.array([7]),
+            data={ORIENTED_BOX_COORDINATES: obb_corners[1:2]},
+        )
+        mixed_annotator = TraceAnnotator(position=Position.TOP_LEFT)
+        clean_annotator = TraceAnnotator(position=Position.TOP_LEFT)
+
+        mixed_annotator.annotate(
+            scene=np.zeros((100, 100, 3), dtype=np.uint8), detections=detections
+        )
+        clean_annotator.annotate(
+            scene=np.zeros((100, 100, 3), dtype=np.uint8), detections=confirmed_only
+        )
+
+        np.testing.assert_array_equal(
+            mixed_annotator.trace.get(tracker_id=7),
+            clean_annotator.trace.get(tracker_id=7),
+        )
+
+    def test_trace_annotator_evicts_pruned_spline_cache_and_clears_on_reset(
+        self,
+    ) -> None:
+        """Smooth spline cache drops pruned tracks and clears on reset()."""
+        scene = np.zeros((100, 100, 3), dtype=np.uint8)
+        annotator = TraceAnnotator(trace_length=2, smooth=True)
+        det = Detections(
+            xyxy=np.array([[10, 10, 20, 20]], dtype=np.float32),
+            class_id=np.array([0]),
+            tracker_id=np.array([42]),
+        )
+        annotator.annotate(scene=scene.copy(), detections=det)
+        cache = getattr(annotator, "_spline_cache", {})
+        assert 42 in cache
+
+        other = Detections(
+            xyxy=np.array([[30, 30, 40, 40]], dtype=np.float32),
+            class_id=np.array([0]),
+            tracker_id=np.array([99]),
+        )
+        for _ in range(3):
+            annotator.annotate(scene=scene.copy(), detections=other)
+        assert len(annotator.trace.get(tracker_id=42)) == 0
+        assert 42 not in cache
+        assert 99 in cache
+
+        annotator.reset()
+        assert len(cache) == 0
+
+    def test_heatmap_annotator_skips_offscreen_anchors_cleanly(self) -> None:
+        """Anchors whose heat disk lies wholly outside the frame leave the scene
+        untouched."""
+        scene = np.full((40, 40, 3), 50, dtype=np.uint8)
+        detections = _create_detections(xyxy=[[500, 500, 520, 520]])
+
+        result = HeatMapAnnotator(radius=10).annotate(
+            scene=scene.copy(), detections=detections
+        )
+
+        assert np.array_equal(result, scene)
+
+    def test_heatmap_annotator_paints_disk_overlapping_frame_from_offscreen_anchor(
+        self,
+    ) -> None:
+        """An offscreen anchor paints the part of its heat disk inside the frame."""
+        scene = np.full((40, 40, 3), 50, dtype=np.uint8)
+        detections = _create_detections(xyxy=[[10, 30, 30, 41]])
+
+        result = HeatMapAnnotator(radius=10).annotate(
+            scene=scene.copy(), detections=detections
+        )
+
+        assert (result != scene).any()
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            pytest.param((0, 40, 3), id="zero-height"),
+            pytest.param((40, 0, 3), id="zero-width"),
+        ],
+    )
+    def test_heat_map_returns_zero_size_scene_unchanged(
+        self, shape: tuple[int, int, int]
+    ) -> None:
+        """A scene with zero height or width bypasses heatmap blending."""
+        scene = np.zeros(shape, dtype=np.uint8)
+        detections = Detections(xyxy=np.array([[10.0, 10.0, 20.0, 20.0]]))
+
+        result = HeatMapAnnotator().annotate(scene=scene, detections=detections)
+
+        assert result.shape == shape

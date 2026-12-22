@@ -3,15 +3,14 @@ from hashlib import md5
 from pathlib import Path
 
 from supervision.assets.list import MEDIA_ASSETS, Assets
-from supervision.utils.file import _download_to_file
+from supervision.io.file import _download_to_file
 from supervision.utils.logger import _get_logger
 
 logger = _get_logger(__name__)
 
 
 def is_md5_hash_matching(filename: str | Path, original_md5_hash: str) -> bool:
-    """
-    Check if the MD5 hash of a file matches the original hash.
+    """Check a file's MD5 in bounded chunks against the original hash.
 
     Note: MD5 is used here for file integrity checking (detecting corruption),
     not for cryptographic security purposes.
@@ -22,21 +21,31 @@ def is_md5_hash_matching(filename: str | Path, original_md5_hash: str) -> bool:
 
     Returns:
         True if the hashes match, False otherwise.
+
+    Example:
+        ```pycon
+        >>> import tempfile
+        >>> # A file that does not exist never matches.
+        >>> with tempfile.TemporaryDirectory() as directory:
+        ...     missing = f"{directory}/missing-file.mp4"
+        ...     is_md5_hash_matching(missing, "8155ff4e4de08cfa25f39de96483f918")
+        False
+
+        ```
     """
     if not os.path.exists(filename):
         return False
 
     with open(filename, "rb") as file:
-        file_contents = file.read()
-        computed_md5_hash = md5(file_contents, usedforsecurity=False)
+        computed_md5_hash = md5(usedforsecurity=False)
+        while chunk := file.read(1024 * 1024):
+            computed_md5_hash.update(chunk)
 
     return computed_md5_hash.hexdigest() == original_md5_hash
 
 
 def _download_asset(filename: str, destination: Path) -> None:
-    """
-    Download asset bytes to the target destination via a temporary file.
-    """
+    """Download asset bytes to the target destination via a temporary file."""
     _download_to_file(MEDIA_ASSETS[filename][0], destination, timeout=30.0, stream=True)
 
 
@@ -47,9 +56,7 @@ def _download_verified_asset(
     check_target: str | Path,
     retry_on_mismatch: bool = True,
 ) -> None:
-    """
-    Download an asset and reject payloads whose MD5 does not match the catalog.
-    """
+    """Download an asset and reject payloads whose MD5 does not match the catalog."""
     _download_asset(filename, destination)
 
     if is_md5_hash_matching(check_target, original_md5_hash):
@@ -75,8 +82,7 @@ def download_assets(
     asset_name: Assets | str,
     directory: str | Path | None = None,
 ) -> str:
-    """
-    Download a specified asset if it doesn't already exist or is corrupted.
+    """Download a specified asset if it doesn't already exist or is corrupted.
 
     Args:
         asset_name: The name or type of the asset to be downloaded.
@@ -98,7 +104,6 @@ def download_assets(
 
         ```
     """
-
     filename = asset_name.filename if isinstance(asset_name, Assets) else asset_name
     if directory is None:
         destination = Path.cwd() / filename
@@ -121,6 +126,7 @@ def download_assets(
                 check_target=check_target,
             )
         else:
+            # Case: the file exists, so keep it unless its checksum differs.
             if not is_md5_hash_matching(check_target, original_md5_hash):
                 logger.warning("File corrupted. Re-downloading...")
                 os.remove(check_target)

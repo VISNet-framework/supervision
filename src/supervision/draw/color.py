@@ -53,7 +53,8 @@ ROBOFLOW_COLOR_PALETTE = ["C28DFC", "A351FB", "8315F9", "6706CE", "5905B3", "4D0
 
 
 def _validate_color_hex(color_hex: str) -> None:
-    color_hex = color_hex.lstrip("#")
+    """Validate a 3-, 4-, 6-, or 8-digit hex color with an optional leading hash."""
+    color_hex = color_hex.removeprefix("#")
     if not all(c in "0123456789abcdefABCDEF" for c in color_hex):
         raise ValueError("Invalid characters in color hash")
     if len(color_hex) not in (3, 4, 6, 8):
@@ -62,8 +63,7 @@ def _validate_color_hex(color_hex: str) -> None:
 
 @dataclass
 class Color:
-    """
-    Represents a color in RGBA format.
+    """Represents a color in RGBA format.
 
     This class provides methods to work with colors, including creating colors from hex
     codes, converting colors to hex strings, RGB tuples, BGR tuples, RGBA tuples,
@@ -102,7 +102,9 @@ class Color:
 
     def __post_init__(self) -> None:
         """Validate that direct Color construction uses byte-sized channels."""
+        # Reject a color when any channel is outside the byte range.
         if not (
+            # All four channels, alpha included, must fit in one byte (0-255).
             0 <= self.r <= 255
             and 0 <= self.g <= 255
             and 0 <= self.b <= 255
@@ -115,8 +117,7 @@ class Color:
 
     @classmethod
     def from_hex(cls, color_hex: str) -> Color:
-        """
-        Create a Color instance from a hex string.
+        """Create a Color instance from a hex string.
 
         Args:
             color_hex: The hex string representing the color. This string can
@@ -126,6 +127,11 @@ class Color:
 
         Returns:
             An instance representing the color.
+
+        Raises:
+            ValueError: If `color_hex` has more than one leading `#`, a character
+                that is not a hexadecimal digit, or a length other than 3, 4, 6 or
+                8 digits.
 
         Example:
             ```pycon
@@ -143,7 +149,7 @@ class Color:
             ```
         """
         _validate_color_hex(color_hex)
-        color_hex = color_hex.lstrip("#")
+        color_hex = color_hex.removeprefix("#")
         if len(color_hex) == 3:
             color_hex = "".join(c * 2 for c in color_hex)
         elif len(color_hex) == 4:
@@ -158,8 +164,7 @@ class Color:
 
     @classmethod
     def from_rgb_tuple(cls, color_tuple: tuple[int, int, int]) -> Color:
-        """
-        Create a Color instance from an RGB tuple.
+        """Create a Color instance from an RGB tuple.
 
         Args:
             color_tuple: A tuple representing the color in RGB format, where each
@@ -186,8 +191,7 @@ class Color:
 
     @classmethod
     def from_bgr_tuple(cls, color_tuple: tuple[int, int, int]) -> Color:
-        """
-        Create a Color instance from a BGR tuple.
+        """Create a Color instance from a BGR tuple.
 
         Args:
             color_tuple: A tuple representing the color in BGR format, where each
@@ -214,8 +218,7 @@ class Color:
 
     @classmethod
     def from_rgba_tuple(cls, color_tuple: tuple[int, int, int, int]) -> Color:
-        """
-        Create a Color instance from an RGBA tuple.
+        """Create a Color instance from an RGBA tuple.
 
         Args:
             color_tuple: A tuple representing the color in RGBA format, where each
@@ -236,6 +239,7 @@ class Color:
             ```
         """
         r, g, b, a = color_tuple
+        # Reject the tuple when any of the four RGBA channels is outside 0-255.
         if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255 and 0 <= a <= 255):
             raise ValueError(
                 f"RGBA values must be in range 0-255, got ({r}, {g}, {b}, {a})"
@@ -244,8 +248,7 @@ class Color:
 
     @classmethod
     def from_bgra_tuple(cls, color_tuple: tuple[int, int, int, int]) -> Color:
-        """
-        Create a Color instance from a BGRA tuple.
+        """Create a Color instance from a BGRA tuple.
 
         Args:
             color_tuple: A tuple representing the color in BGRA format, where each
@@ -266,6 +269,7 @@ class Color:
             ```
         """
         b, g, r, a = color_tuple
+        # Reject the tuple when any of the four BGRA channels is outside 0-255.
         if not (0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255 and 0 <= a <= 255):
             raise ValueError(
                 f"BGRA values must be in range 0-255, got ({b}, {g}, {r}, {a})"
@@ -273,8 +277,7 @@ class Color:
         return cls(r=r, g=g, b=b, a=a)
 
     def as_hex(self) -> str:
-        """
-        Converts the Color instance to a hex string.
+        """Converts the Color instance to a hex string.
 
         Returns:
             The hexadecimal color string. Returns `#RRGGBBAA` if alpha is not 255,
@@ -296,8 +299,7 @@ class Color:
         return f"#{self.r:02x}{self.g:02x}{self.b:02x}"
 
     def as_rgb(self) -> tuple[int, int, int]:
-        """
-        Returns the color as an RGB tuple.
+        """Returns the color as an RGB tuple.
 
         Returns:
             RGB tuple.
@@ -313,8 +315,7 @@ class Color:
         return self.r, self.g, self.b
 
     def as_bgr(self) -> tuple[int, int, int]:
-        """
-        Returns the color as a BGR tuple.
+        """Returns the color as a BGR tuple.
 
         Returns:
             BGR tuple.
@@ -330,8 +331,7 @@ class Color:
         return self.b, self.g, self.r
 
     def as_rgba(self) -> tuple[int, int, int, int]:
-        """
-        Returns the color as an RGBA tuple.
+        """Returns the color as an RGBA tuple.
 
         Returns:
             RGBA tuple.
@@ -347,8 +347,7 @@ class Color:
         return self.r, self.g, self.b, self.a
 
     def as_bgra(self) -> tuple[int, int, int, int]:
-        """
-        Returns the color as a BGRA tuple.
+        """Returns the color as a BGRA tuple.
 
         Returns:
             BGRA tuple.
@@ -404,8 +403,11 @@ class Color:
         return f"Color(r={self.r}, g={self.g}, b={self.b}, a={self.a})"
 
     def __eq__(self, other: Any) -> bool:
+        # Two colors are equal only when all four channels match.
         return (
+            # Only another Color is comparable; this also guards the reads below.
             isinstance(other, Color)
+            # Equal by value, alpha included: opaque and translucent copies differ.
             and self.r == other.r
             and self.g == other.g
             and self.b == other.b
@@ -419,8 +421,7 @@ class ColorPalette:
 
     @classproperty
     def DEFAULT(cls) -> ColorPalette:
-        """
-        Returns a default color palette.
+        """Returns a default color palette.
 
         Returns:
             A ColorPalette instance with default colors.
@@ -440,8 +441,7 @@ class ColorPalette:
 
     @classproperty
     def ROBOFLOW(cls) -> ColorPalette:
-        """
-        Returns a Roboflow color palette.
+        """Returns a Roboflow color palette.
 
         Returns:
             A ColorPalette instance with Roboflow colors.
@@ -465,14 +465,17 @@ class ColorPalette:
 
     @classmethod
     def from_hex(cls, color_hex_list: list[str]) -> ColorPalette:
-        """
-        Create a ColorPalette instance from a list of hex strings.
+        """Create a ColorPalette instance from a list of hex strings.
 
         Args:
             color_hex_list: List of color hex strings.
 
         Returns:
             A ColorPalette instance.
+
+        Raises:
+            ValueError: If a string in `color_hex_list` is not a valid hex color, as
+                for :meth:`~supervision.draw.color.Color.from_hex`.
 
         Example:
             ```pycon
@@ -488,8 +491,7 @@ class ColorPalette:
 
     @classmethod
     def from_matplotlib(cls, palette_name: str, color_count: int) -> ColorPalette:
-        """
-        Create a ColorPalette instance from a Matplotlib color palette.
+        """Create a ColorPalette instance from a Matplotlib color palette.
 
         Args:
             palette_name: Name of the Matplotlib palette.
@@ -502,7 +504,7 @@ class ColorPalette:
             ```pycon
             >>> import supervision as sv
             >>> sv.ColorPalette.from_matplotlib('viridis', 5)  # doctest: +ELLIPSIS
-            ColorPalette(colors=[Color(r=68, g=1, b=84), Color(r=58, g=82, b=139), ...])
+            ColorPalette(colors=[Color(r=68, g=1, b=84), Color(r=59, g=82, b=139), ...])
 
             ```
 
@@ -530,13 +532,17 @@ class ColorPalette:
             )
             colors = [mpl_palette(position) for position in positions]
 
+        # Round like `matplotlib.colors.to_hex`; truncating turns channels stored as
+        # `n / 255` floats, such as 0.0902 for 23, into `n - 1`.
         return cls(
-            [Color(int(r * 255), int(g * 255), int(b * 255)) for r, g, b, _ in colors]
+            [
+                Color(round(r * 255), round(g * 255), round(b * 255))
+                for r, g, b, _ in colors
+            ]
         )
 
     def by_idx(self, idx: int) -> Color:
-        """
-        Return the color at a given index in the palette.
+        """Return the color at a given index in the palette.
 
         Args:
             idx: Index of the color in the palette.
@@ -561,8 +567,7 @@ class ColorPalette:
         return self.colors[idx]
 
     def __len__(self) -> int:
-        """
-        Returns the number of colors in the palette.
+        """Returns the number of colors in the palette.
 
         Returns:
             The number of colors.
@@ -571,8 +576,7 @@ class ColorPalette:
 
 
 def unify_to_bgr(color: tuple[int, int, int] | Color) -> tuple[int, int, int]:
-    """
-    Converts a color input in multiple formats to a standardized BGR format.
+    """Converts a color input in multiple formats to a standardized BGR format.
 
     Args:
         color: The color input to be converted,

@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from supervision.detection.compact_mask import CompactMask
 from supervision.detection.core import Detections
+from supervision.detection.shapes.compact_mask import CompactMask
 from supervision.metrics.core import AveragingMethod, MetricTarget
 from supervision.metrics.f1_score import F1Score
 from supervision.metrics.precision import Precision
@@ -12,7 +12,8 @@ from tests.helpers import assert_almost_equal
 
 class TestRecall:
     @pytest.fixture
-    def predictions_multiple_classes(self):
+    def predictions_multiple_classes(self) -> Detections:
+        """Predictions spanning two classes for per-class averaging tests."""
         return Detections(
             xyxy=np.array(
                 [
@@ -26,7 +27,8 @@ class TestRecall:
         )
 
     @pytest.fixture
-    def targets_multiple_classes(self):
+    def targets_multiple_classes(self) -> Detections:
+        """Targets spanning two classes for per-class averaging tests."""
         return Detections(
             xyxy=np.array(
                 [
@@ -39,16 +41,16 @@ class TestRecall:
             class_id=np.array([0, 0, 1]),
         )
 
-    def test_initialization_default(self):
-        """Test that Recall can be initialized with default parameters"""
+    def test_initialization_default(self) -> None:
+        """Test that Recall can be initialized with default parameters."""
         metric = Recall()
         assert metric._metric_target == MetricTarget.BOXES
         assert metric.averaging_method == AveragingMethod.WEIGHTED
         assert metric._predictions_list == []
         assert metric._targets_list == []
 
-    def test_initialization_custom(self):
-        """Test that Recall can be initialized with custom parameters"""
+    def test_initialization_custom(self) -> None:
+        """Test that Recall can be initialized with custom parameters."""
         metric = Recall(
             metric_target=MetricTarget.MASKS,
             averaging_method=AveragingMethod.MACRO,
@@ -89,10 +91,11 @@ class TestRecall:
         metric.reset()
         r_compact = metric.update(det_compact, det_compact).compute()
 
-        assert r_dense.recall_at_50 == pytest.approx(r_compact.recall_at_50)
+        assert r_dense.recall_at_50 == pytest.approx(1.0)
+        assert r_compact.recall_at_50 == pytest.approx(1.0)
 
-    def test_reset(self, dummy_prediction):
-        """Test that reset() clears all stored data"""
+    def test_reset(self, dummy_prediction: Detections) -> None:
+        """Test that reset() clears all stored data."""
         metric = Recall()
 
         # Add some dummy data
@@ -107,8 +110,10 @@ class TestRecall:
         assert metric._predictions_list == []
         assert metric._targets_list == []
 
-    def test_perfect_match(self, detections_50_50, targets_50_50):
-        """Test recall with perfect matching predictions and targets"""
+    def test_perfect_match(
+        self, detections_50_50: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test recall with perfect matching predictions and targets."""
         metric = Recall()
         result = metric.update(detections_50_50, targets_50_50).compute()
 
@@ -119,15 +124,57 @@ class TestRecall:
         assert len(result.matched_classes) == 1
         assert result.matched_classes[0] == 0
 
-    def test_no_overlap(self, predictions_no_overlap, targets_no_overlap):
-        """Test recall with predictions that don't overlap with targets"""
-        metric = Recall()
-        result = metric.update(predictions_no_overlap, targets_no_overlap).compute()
+    @pytest.fixture
+    def empty_detections(self) -> Detections:
+        """Detections holding no boxes, for one-sided empty inputs."""
+        return Detections.empty()
 
-        # No overlap means no TP, only FN
-        # TP = 0, FN = 1 -> recall = TP / (TP + FN) = 0 / 1 = 0.0
-        assert result.recall_at_50 == 0.0
-        assert result.recall_at_75 == 0.0
+    @pytest.mark.parametrize(
+        ("predictions_fixture", "targets_fixture", "expected_50", "expected_75"),
+        [
+            # No overlap: TP=0, FN=1 -> recall = 0 / 1 = 0.0
+            pytest.param(
+                "predictions_no_overlap",
+                "targets_no_overlap",
+                0.0,
+                0.0,
+                id="no-overlap",
+            ),
+            # No predictions: TP=0, FN=1 -> recall = 0 / 1 = 0.0
+            pytest.param(
+                "empty_detections", "targets_50_50", 0.0, 0.0, id="empty-predictions"
+            ),
+            # No targets: TP=0, FN=0 -> recall = 0 / 0 = 0
+            pytest.param(
+                "detections_50_50", "empty_detections", 0.0, 0.0, id="empty-targets"
+            ),
+            # IoU = 0.64: TP=1, FN=0 at 0.5; TP=0, FN=1 at 0.75
+            pytest.param(
+                "predictions_iou_064",
+                "targets_iou_064",
+                1.0,
+                0.0,
+                id="iou-between-thresholds",
+            ),
+        ],
+    )
+    def test_scores_at_iou_50_and_75(
+        self,
+        request: pytest.FixtureRequest,
+        predictions_fixture: str,
+        targets_fixture: str,
+        expected_50: float,
+        expected_75: float,
+    ) -> None:
+        """Recall at IoU 0.5 and 0.75 follows matches between both inputs."""
+        predictions = request.getfixturevalue(predictions_fixture)
+        targets = request.getfixturevalue(targets_fixture)
+        metric = Recall()
+
+        result = metric.update(predictions, targets).compute()
+
+        assert result.recall_at_50 == expected_50
+        assert result.recall_at_75 == expected_75
 
     @pytest.mark.parametrize(
         ("method", "expected"),
@@ -145,7 +192,9 @@ class TestRecall:
             ),
         ],
     )
-    def test_absent_class_predictions_are_tracked(self, method, expected):
+    def test_absent_class_predictions_are_tracked(
+        self, method: AveragingMethod, expected: float
+    ) -> None:
         """A class predicted but never present in the targets is still tracked.
 
         Recall for such a class is 0.0 rather than undefined, which is what sklearn
@@ -171,12 +220,12 @@ class TestRecall:
         assert result.recall_at_50 == expected
         assert list(result.matched_classes) == [0, 1]
 
-    def test_tracked_classes_match_precision_and_f1(self):
+    def test_tracked_classes_match_precision_and_f1(self) -> None:
         """The three metrics must agree on which classes exist for the same data.
 
         They return `matched_classes` and a `*_per_class` array that read as parallel
-        outputs. When the class sets diverge, zipping them silently truncates instead
-        of raising.
+        outputs. When the class sets diverge, zipping them silently truncates instead of
+        raising.
         """
         predictions = Detections(
             xyxy=np.array([[0, 0, 10, 10], [100, 0, 110, 10]], dtype=np.float32),
@@ -223,12 +272,12 @@ class TestRecall:
     ) -> None:
         """The class sets must still agree when a sample has predictions and no targets.
 
-        A background image produces no false negatives, so no recall value changes
-        under WEIGHTED or MICRO, but its predicted classes still have to be tracked.
-        Building the class union only inside the targets-present path leaves them
-        out, and the three metrics disagree again for list inputs that contain one.
-        MACRO is where the background class's 0.0 recall placeholder visibly shifts
-        the aggregate, since it is averaged unweighted across classes.
+        A background image produces no false negatives, so no recall value changes under
+        WEIGHTED or MICRO, but its predicted classes still have to be tracked. Building
+        the class union only inside the targets-present path leaves them out, and the
+        three metrics disagree again for list inputs that contain one. MACRO is where
+        the background class's 0.0 recall placeholder visibly shifts the aggregate,
+        since it is averaged unweighted across classes.
         """
         with_targets_pred = Detections(
             xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
@@ -263,8 +312,8 @@ class TestRecall:
     def test_background_image_size_bucket_filters_predictions_by_size(self) -> None:
         """Size buckets restrict background-image prediction-only classes by size.
 
-        A background image (empty targets) with predictions of different sizes must
-        only surface in the size bucket matching that size; a bucket left with zero
+        A background image (empty targets) with predictions of different sizes must only
+        surface in the size bucket matching that size; a bucket left with zero
         predictions after size filtering must stay empty rather than error.
         """
         predictions = Detections(
@@ -375,28 +424,6 @@ class TestRecall:
         assert np.all(result.recall_per_class[1] == 0.0)  # class 1000: no targets
         assert result.recall_at_50 == pytest.approx(0.5)
 
-    def test_empty_predictions(self, targets_50_50):
-        """Test recall with empty predictions but existing targets"""
-        predictions = Detections.empty()
-
-        metric = Recall()
-        result = metric.update(predictions, targets_50_50).compute()
-
-        # No predictions means TP = 0, FN = 1 -> recall = 0 / 1 = 0.0
-        assert result.recall_at_50 == 0.0
-        assert result.recall_at_75 == 0.0
-
-    def test_empty_targets(self, detections_50_50):
-        """Test recall with predictions but no targets"""
-        targets = Detections.empty()
-
-        metric = Recall()
-        result = metric.update(detections_50_50, targets).compute()
-
-        # No targets means TP = 0, FN = 0 -> recall = 0 / 0 = 0
-        assert result.recall_at_50 == 0.0
-        assert result.recall_at_75 == 0.0
-
     def test_medium_bucket_scores_target_matched_small_prediction(self) -> None:
         """Medium-object recall keeps valid matches even if the prediction is small."""
         predictions = Detections(
@@ -415,9 +442,9 @@ class TestRecall:
         assert result.medium_objects.recall_at_50 == 1.0
 
     def test_single_class_missed_detections(
-        self, detections_50_50, targets_two_objects_class_0
-    ):
-        """Test recall calculation with some missed detections"""
+        self, detections_50_50: Detections, targets_two_objects_class_0: Detections
+    ) -> None:
+        """Test recall calculation with some missed detections."""
         metric = Recall()
         result = metric.update(detections_50_50, targets_two_objects_class_0).compute()
 
@@ -427,9 +454,11 @@ class TestRecall:
         assert_almost_equal(result.recall_at_75, 0.5)
 
     def test_multiple_classes(
-        self, predictions_multiple_classes, targets_multiple_classes
-    ):
-        """Test recall calculation for multiple classes"""
+        self,
+        predictions_multiple_classes: Detections,
+        targets_multiple_classes: Detections,
+    ) -> None:
+        """Test recall calculation for multiple classes."""
         metric = Recall()
         result = metric.update(
             predictions_multiple_classes, targets_multiple_classes
@@ -445,18 +474,10 @@ class TestRecall:
         assert 0 in result.matched_classes
         assert 1 in result.matched_classes
 
-    def test_different_iou_thresholds(self, predictions_iou_064, targets_iou_064):
-        """Test recall at different IoU thresholds"""
-        metric = Recall()
-        result = metric.update(predictions_iou_064, targets_iou_064).compute()
-
-        # IoU = 0.64 > 0.5 but < 0.75
-        # Should match at IoU 0.5 but not at 0.75
-        assert result.recall_at_50 == 1.0  # TP=1, FN=0
-        assert result.recall_at_75 == 0.0  # TP=0, FN=1
-
-    def test_confidence_ranking(self, predictions_confidence_ranking, targets_50_50):
-        """Test that higher confidence predictions are preferred for matching"""
+    def test_confidence_ranking(
+        self, predictions_confidence_ranking: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test that higher confidence predictions are preferred for matching."""
         metric = Recall()
         result = metric.update(predictions_confidence_ranking, targets_50_50).compute()
 
@@ -465,9 +486,9 @@ class TestRecall:
         assert result.recall_at_50 == 1.0
 
     def test_multiple_predictions_one_target(
-        self, predictions_confidence_ranking, targets_50_50
-    ):
-        """Test recall when multiple predictions compete for one target"""
+        self, predictions_confidence_ranking: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test recall when multiple predictions compete for one target."""
         metric = Recall()
         result = metric.update(predictions_confidence_ranking, targets_50_50).compute()
 
@@ -476,9 +497,13 @@ class TestRecall:
         assert result.recall_at_50 == 1.0
 
     def test_list_inputs(
-        self, detections_50_50, targets_50_50, prediction_class_1, target_class_1
-    ):
-        """Test recall with list inputs"""
+        self,
+        detections_50_50: Detections,
+        targets_50_50: Detections,
+        prediction_class_1: Detections,
+        target_class_1: Detections,
+    ) -> None:
+        """Test recall with list inputs."""
         metric = Recall()
         result = metric.update(
             [detections_50_50, prediction_class_1], [targets_50_50, target_class_1]
@@ -488,8 +513,10 @@ class TestRecall:
         assert result.recall_at_50 == 1.0
         assert result.recall_at_75 == 1.0
 
-    def test_mismatched_list_lengths(self, detections_50_50, targets_50_50):
-        """Test that mismatched prediction/target list lengths raise error"""
+    def test_mismatched_list_lengths(
+        self, detections_50_50: Detections, targets_50_50: Detections
+    ) -> None:
+        """Test that mismatched prediction/target list lengths raise error."""
         metric = Recall()
 
         # Should raise ValueError for mismatched lengths
@@ -501,7 +528,7 @@ class TestRecall:
         ["predictions_class_id", "targets_class_id", "predictions_confidence"],
     )
     def test_compute_value_error_for_missing_required_fields(
-        self, missing_attribute
+        self, missing_attribute: str
     ) -> None:
         """Test compute raises ValueError when required fields are missing."""
         metric = Recall()
@@ -539,8 +566,13 @@ class TestRecall:
         "averaging_method",
         [AveragingMethod.MACRO, AveragingMethod.MICRO, AveragingMethod.WEIGHTED],
     )
-    def test_averaging_methods(self, averaging_method, detections_50_50, targets_50_50):
-        """Test different averaging methods"""
+    def test_averaging_methods(
+        self,
+        averaging_method: AveragingMethod,
+        detections_50_50: Detections,
+        targets_50_50: Detections,
+    ) -> None:
+        """Test different averaging methods."""
         metric = Recall(averaging_method=averaging_method)
         result = metric.update(detections_50_50, targets_50_50).compute()
 
@@ -548,8 +580,8 @@ class TestRecall:
         assert result.recall_at_50 == 1.0
         assert result.averaging_method == averaging_method
 
-    def test_macro_averaging(self):
-        """Test MACRO averaging with specific example"""
+    def test_macro_averaging(self) -> None:
+        """Test MACRO averaging with specific example."""
         # Class 0: 1/2 targets matched -> recall = 0.5
         # Class 1: 1/1 targets matched -> recall = 1.0
         # Macro average: (0.5 + 1.0) / 2 = 0.75
@@ -584,7 +616,7 @@ class TestRecall:
         # Macro average: (0.5 + 1.0) / 2 = 0.75
         assert result.recall_at_50 == 0.75
 
-    def test_greedy_matching_two_valid_pairs(self):
+    def test_greedy_matching_two_valid_pairs(self) -> None:
         """Greedy matching finds both TPs; np.unique style missed the second pair.
 
         IoU matrix: [[1.0, 0.667], [0.333, 0.538]]. At iou>=0.5 the optimal

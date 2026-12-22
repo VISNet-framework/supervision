@@ -2,8 +2,9 @@
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from tqdm.auto import tqdm as _real_tqdm
 
 from supervision import DetectionDataset
 from supervision import _cv2 as cv2
+from supervision.dataset.utils import save_dataset_images
 
 
 def _create_dummy_yolo_dataset(root: str, num_images: int = 3) -> tuple[str, str, str]:
@@ -176,176 +178,204 @@ _PASCAL_TQDM = "supervision.dataset.formats.pascal_voc.tqdm"
 _UTILS_TQDM = "supervision.dataset.utils.tqdm"
 
 
-class TestYoloProgress:
-    @patch(_YOLO_TQDM, wraps=_real_tqdm)
-    def test_from_yolo_no_progress_by_default(
-        self, mock_tqdm: object, yolo_dir: tuple[str, str, str]
-    ):
-        """YOLO load does not show progress bar by default."""
-        images_dir, labels_dir, data_yaml = yolo_dir
-        ds = DetectionDataset.from_yolo(
-            images_directory_path=images_dir,
-            annotations_directory_path=labels_dir,
-            data_yaml_path=data_yaml,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is True
+class TestDatasetProgress:
+    """Progress bars of dataset loaders and writers follow `show_progress`."""
+
+    @pytest.mark.parametrize(
+        (
+            "tqdm_target",
+            "directory_fixture",
+            "load",
+            "argument_names",
+            "progress_arguments",
+            "expected_disable",
+        ),
+        [
+            pytest.param(
+                _YOLO_TQDM,
+                "yolo_dir",
+                DetectionDataset.from_yolo,
+                (
+                    "images_directory_path",
+                    "annotations_directory_path",
+                    "data_yaml_path",
+                ),
+                {},
+                True,
+                id="yolo-default",
+            ),
+            pytest.param(
+                _YOLO_TQDM,
+                "yolo_dir",
+                DetectionDataset.from_yolo,
+                (
+                    "images_directory_path",
+                    "annotations_directory_path",
+                    "data_yaml_path",
+                ),
+                {"show_progress": True},
+                False,
+                id="yolo-show-progress",
+            ),
+            pytest.param(
+                _COCO_TQDM,
+                "coco_dir",
+                DetectionDataset.from_coco,
+                ("images_directory_path", "annotations_path"),
+                {},
+                True,
+                id="coco-default",
+            ),
+            pytest.param(
+                _COCO_TQDM,
+                "coco_dir",
+                DetectionDataset.from_coco,
+                ("images_directory_path", "annotations_path"),
+                {"show_progress": True},
+                False,
+                id="coco-show-progress",
+            ),
+            pytest.param(
+                _PASCAL_TQDM,
+                "pascal_voc_dir",
+                DetectionDataset.from_pascal_voc,
+                ("images_directory_path", "annotations_directory_path"),
+                {},
+                True,
+                id="pascal-voc-default",
+            ),
+            pytest.param(
+                _PASCAL_TQDM,
+                "pascal_voc_dir",
+                DetectionDataset.from_pascal_voc,
+                ("images_directory_path", "annotations_directory_path"),
+                {"show_progress": True},
+                False,
+                id="pascal-voc-show-progress",
+            ),
+        ],
+    )
+    def test_load_shows_progress_bar_only_when_requested(
+        self,
+        request: pytest.FixtureRequest,
+        tqdm_target: str,
+        directory_fixture: str,
+        load: Callable[..., DetectionDataset],
+        argument_names: tuple[str, ...],
+        progress_arguments: dict[str, bool],
+        expected_disable: bool,
+    ) -> None:
+        """Loading disables the progress bar unless `show_progress=True` is passed."""
+        paths = request.getfixturevalue(directory_fixture)
+        load_arguments = dict(zip(argument_names, paths))
+
+        with patch(tqdm_target, wraps=_real_tqdm) as mock_tqdm:
+            ds = load(**load_arguments, **progress_arguments)
+
+        assert mock_tqdm.call_args[1]["disable"] is expected_disable
         assert len(ds) == 3
 
-    @patch(_YOLO_TQDM, wraps=_real_tqdm)
-    def test_from_yolo_with_progress(
-        self, mock_tqdm: object, yolo_dir: tuple[str, str, str]
-    ):
-        """YOLO load shows progress bar when show_progress=True."""
-        images_dir, labels_dir, data_yaml = yolo_dir
-        ds = DetectionDataset.from_yolo(
-            images_directory_path=images_dir,
-            annotations_directory_path=labels_dir,
-            data_yaml_path=data_yaml,
-            show_progress=True,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is False
-        assert len(ds) == 3
+    @pytest.mark.parametrize(
+        ("tqdm_target", "dataset_fixture", "save_method", "argument", "output_name"),
+        [
+            pytest.param(
+                _YOLO_TQDM,
+                "yolo_dataset",
+                "as_yolo",
+                "annotations_directory_path",
+                "labels",
+                id="yolo",
+            ),
+            pytest.param(
+                _COCO_TQDM,
+                "coco_dataset",
+                "as_coco",
+                "annotations_path",
+                "annotations.json",
+                id="coco",
+            ),
+            pytest.param(
+                _PASCAL_TQDM,
+                "pascal_voc_dataset",
+                "as_pascal_voc",
+                "annotations_directory_path",
+                "annotations",
+                id="pascal-voc",
+            ),
+        ],
+    )
+    def test_save_hides_progress_bar_by_default(
+        self,
+        request: pytest.FixtureRequest,
+        tmp_path: Path,
+        tqdm_target: str,
+        dataset_fixture: str,
+        save_method: str,
+        argument: str,
+        output_name: str,
+    ) -> None:
+        """Saving annotations does not show a progress bar by default."""
+        dataset = request.getfixturevalue(dataset_fixture)
+        save_arguments = {argument: str(tmp_path / "output" / output_name)}
 
-    @patch(_YOLO_TQDM, wraps=_real_tqdm)
-    def test_as_yolo_with_progress(
-        self, mock_tqdm: object, yolo_dataset: DetectionDataset, tmp_path: Path
-    ):
-        """YOLO save shows progress bar when show_progress=True."""
-        out = tmp_path / "output"
-        yolo_dataset.as_yolo(
-            images_directory_path=str(out / "images"),
-            annotations_directory_path=str(out / "labels"),
-            data_yaml_path=str(out / "data.yaml"),
-            show_progress=True,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is False
+        with patch(tqdm_target, wraps=_real_tqdm) as mock_tqdm:
+            getattr(dataset, save_method)(**save_arguments)
 
-    @patch(_YOLO_TQDM, wraps=_real_tqdm)
-    def test_as_yolo_no_progress_by_default(
-        self, mock_tqdm: object, yolo_dataset: DetectionDataset, tmp_path: Path
-    ):
-        """Saving YOLO annotations does not show progress bar by default."""
-        yolo_dataset.as_yolo(
-            annotations_directory_path=str(tmp_path / "output" / "labels")
-        )
         assert mock_tqdm.call_args[1]["disable"] is True
 
 
-class TestCocoProgress:
-    @patch(_COCO_TQDM, wraps=_real_tqdm)
-    def test_from_coco_no_progress_by_default(
-        self, mock_tqdm: object, coco_dir: tuple[str, str]
-    ):
-        """COCO load does not show progress bar by default."""
-        images_dir, annotations_path = coco_dir
-        ds = DetectionDataset.from_coco(
-            images_directory_path=images_dir,
-            annotations_path=annotations_path,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is True
-        assert len(ds) == 3
-
-    @patch(_COCO_TQDM, wraps=_real_tqdm)
-    def test_from_coco_with_progress(
-        self, mock_tqdm: object, coco_dir: tuple[str, str]
-    ):
-        """COCO load shows progress bar when show_progress=True."""
-        images_dir, annotations_path = coco_dir
-        ds = DetectionDataset.from_coco(
-            images_directory_path=images_dir,
-            annotations_path=annotations_path,
-            show_progress=True,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is False
-        assert len(ds) == 3
-
-    @patch(_COCO_TQDM, wraps=_real_tqdm)
-    def test_as_coco_with_progress(
-        self, mock_tqdm: object, coco_dataset: DetectionDataset, tmp_path: Path
-    ):
-        """COCO save shows progress bar when show_progress=True."""
-        out = tmp_path / "output"
-        coco_dataset.as_coco(
-            images_directory_path=str(out / "images"),
-            annotations_path=str(out / "annotations.json"),
-            show_progress=True,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is False
-
-    @patch(_COCO_TQDM, wraps=_real_tqdm)
-    def test_as_coco_no_progress_by_default(
-        self, mock_tqdm: object, coco_dataset: DetectionDataset, tmp_path: Path
-    ):
-        """Saving COCO annotations does not show progress bar by default."""
-        coco_dataset.as_coco(
-            annotations_path=str(tmp_path / "output" / "annotations.json")
-        )
-        assert mock_tqdm.call_args[1]["disable"] is True
+@patch(_YOLO_TQDM, wraps=_real_tqdm)
+def test_as_yolo_shows_progress_bar_when_requested(
+    mock_tqdm: MagicMock, yolo_dataset: DetectionDataset, tmp_path: Path
+) -> None:
+    """YOLO save shows progress bar when show_progress=True."""
+    out = tmp_path / "output"
+    yolo_dataset.as_yolo(
+        images_directory_path=str(out / "images"),
+        annotations_directory_path=str(out / "labels"),
+        data_yaml_path=str(out / "data.yaml"),
+        show_progress=True,
+    )
+    assert mock_tqdm.call_args[1]["disable"] is False
 
 
-class TestPascalVocProgress:
-    @patch(_PASCAL_TQDM, wraps=_real_tqdm)
-    def test_from_pascal_voc_no_progress_by_default(
-        self, mock_tqdm: object, pascal_voc_dir: tuple[str, str]
-    ):
-        """Pascal VOC load does not show progress bar by default."""
-        images_dir, annotations_dir = pascal_voc_dir
-        ds = DetectionDataset.from_pascal_voc(
-            images_directory_path=images_dir,
-            annotations_directory_path=annotations_dir,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is True
-        assert len(ds) == 3
+@patch(_COCO_TQDM, wraps=_real_tqdm)
+def test_as_coco_shows_progress_bar_when_requested(
+    mock_tqdm: MagicMock, coco_dataset: DetectionDataset, tmp_path: Path
+) -> None:
+    """COCO save shows progress bar when show_progress=True."""
+    out = tmp_path / "output"
+    coco_dataset.as_coco(
+        images_directory_path=str(out / "images"),
+        annotations_path=str(out / "annotations.json"),
+        show_progress=True,
+    )
+    assert mock_tqdm.call_args[1]["disable"] is False
 
-    @patch(_PASCAL_TQDM, wraps=_real_tqdm)
-    def test_from_pascal_voc_with_progress(
-        self, mock_tqdm: object, pascal_voc_dir: tuple[str, str]
-    ):
-        """Pascal VOC load shows progress bar when show_progress=True."""
-        images_dir, annotations_dir = pascal_voc_dir
-        ds = DetectionDataset.from_pascal_voc(
-            images_directory_path=images_dir,
-            annotations_directory_path=annotations_dir,
-            show_progress=True,
-        )
-        assert mock_tqdm.call_args[1]["disable"] is False
-        assert len(ds) == 3
 
-    def test_as_pascal_voc_with_progress(
-        self, pascal_voc_dataset: DetectionDataset, tmp_path: Path
-    ):
-        """Pascal VOC save shows progress bar when show_progress=True."""
-        out = tmp_path / "output"
-        with (
-            patch(_PASCAL_TQDM, wraps=_real_tqdm) as mock_tqdm,
-            patch(_UTILS_TQDM, wraps=_real_tqdm),
-        ):
-            pascal_voc_dataset.as_pascal_voc(
-                images_directory_path=str(out / "images"),
-                annotations_directory_path=str(out / "annotations"),
-                show_progress=True,
-            )
-            assert mock_tqdm.call_args[1]["disable"] is False
-
-    @patch(_PASCAL_TQDM, wraps=_real_tqdm)
-    def test_as_pascal_voc_no_progress_by_default(
-        self, mock_tqdm: object, pascal_voc_dataset: DetectionDataset, tmp_path: Path
-    ):
-        """Saving Pascal VOC annotations does not show progress bar by default."""
-        pascal_voc_dataset.as_pascal_voc(
-            annotations_directory_path=str(tmp_path / "output" / "annotations")
-        )
-        assert mock_tqdm.call_args[1]["disable"] is True
+@patch(_PASCAL_TQDM, wraps=_real_tqdm)
+@patch(_UTILS_TQDM, MagicMock(wraps=_real_tqdm))
+def test_as_pascal_voc_shows_progress_bar_when_requested(
+    mock_tqdm: MagicMock,
+    pascal_voc_dataset: DetectionDataset,
+    tmp_path: Path,
+) -> None:
+    """Pascal VOC save shows progress bar when show_progress=True."""
+    out = tmp_path / "output"
+    pascal_voc_dataset.as_pascal_voc(
+        images_directory_path=str(out / "images"),
+        annotations_directory_path=str(out / "annotations"),
+        show_progress=True,
+    )
+    assert mock_tqdm.call_args[1]["disable"] is False
 
 
 class TestSaveImagesProgress:
     @patch(_UTILS_TQDM, wraps=_real_tqdm)
     def test_save_images_with_progress(
-        self, mock_tqdm: object, yolo_dataset: DetectionDataset, tmp_path: Path
-    ):
+        self, mock_tqdm: MagicMock, yolo_dataset: DetectionDataset, tmp_path: Path
+    ) -> None:
         """save_dataset_images shows progress bar when show_progress=True."""
-        from supervision.dataset.utils import save_dataset_images
-
         out_images = str(tmp_path / "output_images")
         save_dataset_images(
             dataset=yolo_dataset,
@@ -357,11 +387,9 @@ class TestSaveImagesProgress:
 
     @patch(_UTILS_TQDM, wraps=_real_tqdm)
     def test_save_dataset_images_no_progress_by_default(
-        self, mock_tqdm: object, yolo_dataset: DetectionDataset, tmp_path: Path
-    ):
+        self, mock_tqdm: MagicMock, yolo_dataset: DetectionDataset, tmp_path: Path
+    ) -> None:
         """save_dataset_images does not show progress bar by default."""
-        from supervision.dataset.utils import save_dataset_images
-
         save_dataset_images(
             dataset=yolo_dataset,
             images_directory_path=str(tmp_path / "output_images_default"),
@@ -369,17 +397,13 @@ class TestSaveImagesProgress:
         assert mock_tqdm.call_args[1]["disable"] is True
 
 
-class TestBackwardCompatibility:
-    """Ensure show_progress=False (default) doesn't change behavior."""
+@pytest.mark.parametrize(
+    "dataset_fixture", ["yolo_dataset", "coco_dataset", "pascal_voc_dataset"]
+)
+def test_dataset_load_with_default_arguments_keeps_every_image(
+    request: pytest.FixtureRequest, dataset_fixture: str
+) -> None:
+    """Loading with the default `show_progress=False` keeps the dataset size."""
+    dataset = request.getfixturevalue(dataset_fixture)
 
-    def test_from_yolo_default_works(self, yolo_dataset: DetectionDataset):
-        """YOLO load with default args returns correct dataset size."""
-        assert len(yolo_dataset) == 3
-
-    def test_from_coco_default_works(self, coco_dataset: DetectionDataset):
-        """COCO load with default args returns correct dataset size."""
-        assert len(coco_dataset) == 3
-
-    def test_from_pascal_voc_default_works(self, pascal_voc_dataset: DetectionDataset):
-        """Pascal VOC load with default args returns correct dataset size."""
-        assert len(pascal_voc_dataset) == 3
+    assert len(dataset) == 3

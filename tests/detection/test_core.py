@@ -1,27 +1,36 @@
 import warnings
+from contextlib import AbstractContextManager
 from contextlib import ExitStack as DoesNotRaise
+from copy import deepcopy
+from typing import Any
 
 import numpy as np
 import pytest
 
+import supervision as sv
 from supervision.config import ORIENTED_BOX_COORDINATES
-from supervision.detection.compact_mask import CompactMask
+from supervision.detection import core
 from supervision.detection.core import (
     Detections,
-    _merge_detection_group,
-    _merge_obb_corners,
-    merge_inner_detection_object_pair,
-    merge_inner_detections_objects,
 )
-from supervision.detection.utils.boxes import xyxyxyxy_to_xyxy
-from supervision.detection.utils.iou_and_nms import (
-    OverlapMetric,
-    box_iou_batch,
-    oriented_box_iou_batch,
-)
+from supervision.detection.shapes.compact_mask import CompactMask
+from supervision.detection.shapes.masks import calculate_masks_centroids
 from supervision.geometry.core import Position
 from supervision.utils.internal import SupervisionWarnings
+from tests.detection.helpers import (
+    TEST_DET_1,
+    TEST_MASK,
+    _make_obb_detections,
+    _rotated_rect,
+)
 from tests.helpers import _create_detections
+
+
+def _required(values: np.ndarray | None) -> np.ndarray:
+    """Narrow a ``Detections`` field that the test data always sets."""
+    assert values is not None
+    return values
+
 
 PREDICTIONS = np.array(
     [
@@ -38,6 +47,7 @@ PREDICTIONS = np.array(
     dtype=np.float32,
 )
 
+
 DETECTIONS = Detections(
     xyxy=PREDICTIONS[:, :4],
     confidence=PREDICTIONS[:, 4],
@@ -45,97 +55,26 @@ DETECTIONS = Detections(
 )
 
 
-# Merge test
-TEST_MASK = np.zeros((1000, 1000), dtype=bool)
-TEST_MASK[300:351, 200:251] = True
-TEST_DET_1 = Detections(
-    xyxy=np.array([[10, 10, 20, 20], [30, 30, 40, 40], [50, 50, 60, 60]]),
-    mask=np.array([TEST_MASK, TEST_MASK, TEST_MASK]),
-    confidence=np.array([0.1, 0.2, 0.3]),
-    class_id=np.array([1, 2, 3]),
-    tracker_id=np.array([1, 2, 3]),
-    data={
-        "some_key": [1, 2, 3],
-        "other_key": [["1", "2"], ["3", "4"], ["5", "6"]],
-    },
-)
-TEST_DET_2 = Detections(
-    xyxy=np.array([[70, 70, 80, 80], [90, 90, 100, 100]]),
-    mask=np.array([TEST_MASK, TEST_MASK]),
-    confidence=np.array([0.4, 0.5]),
-    class_id=np.array([4, 5]),
-    tracker_id=np.array([4, 5]),
-    data={
-        "some_key": [4, 5],
-        "other_key": [["7", "8"], ["9", "10"]],
-    },
-)
-TEST_DET_1_2 = Detections(
-    xyxy=np.array(
-        [
-            [10, 10, 20, 20],
-            [30, 30, 40, 40],
-            [50, 50, 60, 60],
-            [70, 70, 80, 80],
-            [90, 90, 100, 100],
-        ]
-    ),
-    mask=np.array([TEST_MASK, TEST_MASK, TEST_MASK, TEST_MASK, TEST_MASK]),
-    confidence=np.array([0.1, 0.2, 0.3, 0.4, 0.5]),
-    class_id=np.array([1, 2, 3, 4, 5]),
-    tracker_id=np.array([1, 2, 3, 4, 5]),
-    data={
-        "some_key": [1, 2, 3, 4, 5],
-        "other_key": [["1", "2"], ["3", "4"], ["5", "6"], ["7", "8"], ["9", "10"]],
-    },
-)
-TEST_DET_ZERO_LENGTH = Detections(
-    xyxy=np.empty((0, 4), dtype=np.float32),
-    mask=np.empty((0, *TEST_MASK.shape), dtype=bool),
-    confidence=np.empty((0,)),
-    class_id=np.empty((0,)),
-    tracker_id=np.empty((0,)),
-    data={
-        "some_key": [],
-        "other_key": [],
-    },
-)
-TEST_DET_NONE = Detections(
-    xyxy=np.empty((0, 4), dtype=np.float32),
-)
-TEST_DET_DIFFERENT_FIELDS = Detections(
-    xyxy=np.array([[88, 88, 99, 99]]),
-    mask=np.array([np.logical_not(TEST_MASK)]),
-    confidence=None,
-    class_id=None,
-    tracker_id=np.array([9]),
-    data={"some_key": [9], "other_key": [["11", "12"]]},
-)
-TEST_DET_DIFFERENT_DATA = Detections(
-    xyxy=np.array([[88, 88, 99, 99]]),
-    mask=np.array([np.logical_not(TEST_MASK)]),
-    confidence=np.array([0.9]),
-    class_id=np.array([9]),
-    tracker_id=np.array([9]),
-    data={
-        "never_seen_key": [9],
-    },
-)
 TEST_DET_WITH_METADATA = Detections(
     xyxy=np.array([[10, 10, 20, 20]]),
     class_id=np.array([1]),
     metadata={"source": "camera1"},
 )
 
+
 TEST_DET_WITH_METADATA_2 = Detections(
     xyxy=np.array([[30, 30, 40, 40]]),
     class_id=np.array([2]),
     metadata={"source": "camera1"},
 )
+
+
 TEST_DET_NO_METADATA = Detections(
     xyxy=np.array([[10, 10, 20, 20]]),
     class_id=np.array([1]),
 )
+
+
 TEST_DET_DIFFERENT_METADATA = Detections(
     xyxy=np.array([[50, 50, 60, 60]]),
     class_id=np.array([3]),
@@ -144,7 +83,7 @@ TEST_DET_DIFFERENT_METADATA = Detections(
 
 
 @pytest.mark.parametrize("mask_dtype", [bool, np.bool_])
-def test_detections_bool_mask_types_do_not_warn(mask_dtype) -> None:
+def test_detections_bool_mask_types_do_not_warn(mask_dtype: type) -> None:
     with warnings.catch_warnings(record=True) as recorded_warnings:
         warnings.simplefilter("always")
         Detections(
@@ -184,7 +123,7 @@ def test_detections_non_bool_mask_warns_with_migration_path() -> None:
         # Expected: Only high-confidence detections are kept, filtering out noise.
         (
             DETECTIONS,
-            DETECTIONS.confidence > 0.5,
+            _required(DETECTIONS.confidence) > 0.5,
             _create_detections(
                 xyxy=[
                     [2254, 906, 2447, 1353],
@@ -304,7 +243,7 @@ def test_detections_non_bool_mask_warns_with_migration_path() -> None:
         # Expected: Returns an empty Detections object without crashing.
         (
             Detections.empty(),
-            np.isin(Detections.empty()["class_name"], ["cat", "dog"]),
+            np.isin(np.asarray(Detections.empty()["class_name"]), ["cat", "dog"]),
             Detections.empty(),
             DoesNotRaise(),
         ),
@@ -314,12 +253,13 @@ def test_getitem(
     detections: Detections,
     index: int | np.integer | slice | list[int] | np.ndarray,
     expected_result: Detections | None,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
-    """
-    Ensures that `Detections.__getitem__` (indexing/slicing) works correctly for various
-    input types. This is a core feature that allows users to filter and manipulate
-    detection results easily.
+    """Ensures that `Detections.__getitem__` (indexing/slicing) works correctly for
+    various input types.
+
+    This is a core feature that allows users to filter and manipulate detection results
+    easily.
     """
     with exception:
         result = detections[index]
@@ -338,6 +278,103 @@ def test_select_returns_detection_subset() -> None:
         tracker_id=np.array([1, 3]),
         data={"some_key": [1, 3], "other_key": [["1", "2"], ["5", "6"]]},
     )
+
+
+def test_detections_scalar_data_select_preserves_scalar_data() -> None:
+    """Selecting detections preserves scalar data shared across rows."""
+    detections = Detections(
+        xyxy=np.array(
+            [[0, 0, 1, 1], [2, 2, 3, 3]],
+            dtype=np.float32,
+        ),
+        data={"class_name": np.array("person")},
+    )
+
+    selected = detections.select([1])
+
+    class_name = selected.data["class_name"]
+    assert isinstance(class_name, np.ndarray)
+    assert class_name.shape == ()
+    assert class_name.item() == "person"
+
+
+@pytest.mark.parametrize(
+    ("index", "expected_rows"),
+    [
+        pytest.param([True, False, True], [0, 2], id="mixed"),
+        pytest.param([True, True, True], [0, 1, 2], id="all-true"),
+        pytest.param([False, False, False], [], id="all-false"),
+        pytest.param([np.True_, np.False_, np.True_], [0, 2], id="numpy-bool-elements"),
+    ],
+)
+def test_detections_select_boolean_list_data_follows_mask(
+    index: list[bool], expected_rows: list[int]
+) -> None:
+    """A list of booleans selects the same rows from list data as from arrays."""
+    # Detections.__getitem__ accepts boolean lists at runtime; its annotation
+    # only lists integer lists.
+    result = TEST_DET_1[index]  # type: ignore[index]
+
+    assert isinstance(result, Detections)
+    assert result == TEST_DET_1[np.array(index, dtype=bool)]
+    assert result.data["some_key"] == [[1, 2, 3][i] for i in expected_rows]
+
+
+class TestDetectionsZeroDimensionalIndex:
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            pytest.param(np.int8, id="int8"),
+            pytest.param(np.uint8, id="uint8"),
+            pytest.param(np.int32, id="int32"),
+            pytest.param(np.int64, id="int64"),
+        ],
+    )
+    @pytest.mark.parametrize("row", [0, 2, -1])
+    def test_matches_python_int(self, dtype: type[np.integer], row: int) -> None:
+        """A 0-d integer array selects the same row as the equivalent Python int."""
+        if row < 0 and not np.issubdtype(dtype, np.signedinteger):
+            pytest.skip("unsigned dtypes cannot hold negative indices")
+        index = np.array(row, dtype=dtype)
+
+        result = TEST_DET_1[index]
+        expected = TEST_DET_1[row]
+
+        assert isinstance(result, Detections)
+        assert isinstance(expected, Detections)
+        assert result == expected
+        assert result.data["some_key"] == expected.data["some_key"]
+
+    def test_compact_mask_detections(self) -> None:
+        """A 0-d index keeps a CompactMask row selection aligned with the boxes."""
+        masks = np.zeros((3, 8, 8), dtype=bool)
+        for row in range(3):
+            masks[row, row : row + 2, row : row + 2] = True
+        detections = Detections(
+            xyxy=np.array([[0, 0, 2, 2], [1, 1, 3, 3], [2, 2, 4, 4]], dtype=float),
+            mask=masks,
+            class_id=np.array([0, 1, 2]),
+        ).to_compact_masks()
+
+        result = detections[np.array(1)]
+
+        assert isinstance(result, Detections)
+        assert isinstance(result.mask, CompactMask)
+        assert result == detections[1]
+        np.testing.assert_array_equal(np.asarray(result.mask), masks[[1]])
+
+    def test_empty_detections(self) -> None:
+        """A 0-d index on empty detections behaves like an int index."""
+        assert Detections.empty()[np.array(0)] == Detections.empty()[0]
+
+    def test_out_of_bounds_raises_index_error(self) -> None:
+        """An out-of-range 0-d index raises the same IndexError as an int."""
+        with pytest.raises(IndexError) as int_error:
+            TEST_DET_1[3]
+        with pytest.raises(IndexError) as array_error:
+            TEST_DET_1[np.array(3)]
+
+        assert str(array_error.value) == str(int_error.value)
 
 
 def test_select_empty_returns_fresh_metadata_dict() -> None:
@@ -364,7 +401,10 @@ def test_select_non_empty_slice_returns_fresh_arrays() -> None:
         confidence=np.array([0.1, 0.2], dtype=np.float32),
         class_id=np.array([1, 2]),
         tracker_id=np.array([10, 20]),
-        data={"features": np.array([[1, 2], [3, 4]])},
+        data={
+            "features": np.array([[1, 2], [3, 4]]),
+            "tags": [np.array([4]), [2, 3]],
+        },
     )
 
     result = detections.select(slice(0, 1))
@@ -380,13 +420,20 @@ def test_select_non_empty_slice_returns_fresh_arrays() -> None:
     result.class_id[0] = 9
     result.tracker_id[0] = 90
     result.data["features"][0, 0] = 99
+    result.data["tags"][0][0] = 99
 
     assert detections.xyxy[0, 0] == 0
+    assert isinstance(detections.mask, np.ndarray)
+    assert detections.confidence is not None
+    assert detections.class_id is not None
+    assert detections.tracker_id is not None
+    assert isinstance(detections.data["features"], np.ndarray)
     assert detections.mask[0, 0, 0]
     assert detections.confidence[0] == pytest.approx(0.1)
     assert detections.class_id[0] == 1
     assert detections.tracker_id[0] == 10
     assert detections.data["features"][0, 0] == 1
+    np.testing.assert_array_equal(detections.data["tags"][0], [4])
 
 
 def test_select_compact_mask_slice_returns_fresh_arrays() -> None:
@@ -406,14 +453,67 @@ def test_select_compact_mask_slice_returns_fresh_arrays() -> None:
     assert detections.mask.offsets[0, 0] == 0
 
 
-def test_setitem_rejects_data_length_mismatch() -> None:
-    """Data assignment rejects values not aligned with detections length."""
-    detections = Detections(
-        xyxy=np.array([[0, 0, 1, 1], [2, 2, 3, 3]], dtype=np.float32)
-    )
+class TestDetectionsSetItem:
+    """Test assigning data through
+    :meth:`~supervision.detection.core.Detections.__setitem__`."""
 
-    with pytest.raises(ValueError, match=r"must be \(2,\)"):
-        detections["name"] = np.array(["cat"])
+    @staticmethod
+    def _two_detections() -> Detections:
+        """Build two detections without `data`."""
+        return Detections(xyxy=np.array([[0, 0, 1, 1], [2, 2, 3, 3]], dtype=np.float32))
+
+    def test_rejects_data_length_mismatch(self) -> None:
+        """Data assignment rejects values not aligned with detections length."""
+        detections = self._two_detections()
+
+        with pytest.raises(ValueError, match=r"must be \(2,\)"):
+            detections["name"] = np.array(["cat"])
+
+    @pytest.mark.skipif(
+        np.lib.NumpyVersion(np.__version__) < "1.24.0",
+        reason="NumPy < 1.24 builds an object array from items of different shapes",
+    )
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(
+                [np.zeros((3, 2)), np.ones((4, 2))], id="polygons-of-different-sizes"
+            ),
+            pytest.param([["cat"], ["dog", "puppy"]], id="nested-lists"),
+        ],
+    )
+    def test_keeps_list_with_items_of_different_shapes(self, value: list[Any]) -> None:
+        """A list NumPy cannot stack is stored as given, as the constructor does."""
+        detections = self._two_detections()
+
+        detections["value"] = value
+
+        stored = detections["value"]
+        assert isinstance(stored, list)
+        for stored_item, item in zip(stored, value, strict=True):
+            np.testing.assert_array_equal(stored_item, item)
+        assert detections == detections
+        assert detections == deepcopy(detections)
+
+
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(np.__version__) < "1.24.0",
+    reason="NumPy < 1.24 converts ragged lists to object arrays",
+)
+def test_detections_merge_mixed_assigned_data() -> None:
+    """Merge ragged and uniform assigned metadata without losing entries."""
+    ragged = Detections(xyxy=np.zeros((2, 4)))
+    uniform = Detections(xyxy=np.zeros((2, 4)))
+    ragged["tags"] = [[1], [2, 3]]
+    uniform["tags"] = [[4], [5]]
+
+    merged = Detections.merge([ragged, uniform])
+
+    assert isinstance(merged.data["tags"], list)
+    np.testing.assert_array_equal(merged.data["tags"][0], [1])
+    np.testing.assert_array_equal(merged.data["tags"][1], [2, 3])
+    np.testing.assert_array_equal(merged.data["tags"][2], [4])
+    np.testing.assert_array_equal(merged.data["tags"][3], [5])
 
 
 def test_get_data_returns_detection_data_value() -> None:
@@ -422,471 +522,6 @@ def test_get_data_returns_detection_data_value() -> None:
 
     assert result == [1, 2, 3]
     assert TEST_DET_1.get_data("missing") is None
-
-
-@pytest.mark.parametrize(
-    ("detections_list", "expected_result", "exception"),
-    [
-        ([], Detections.empty(), DoesNotRaise()),  # empty detections list
-        (
-            [Detections.empty()],
-            Detections.empty(),
-            DoesNotRaise(),
-        ),  # single empty detections
-        (
-            [Detections.empty(), Detections.empty()],
-            Detections.empty(),
-            DoesNotRaise(),
-        ),  # two empty detections
-        (
-            [TEST_DET_1],
-            TEST_DET_1,
-            DoesNotRaise(),
-        ),  # single detection with fields
-        (
-            [TEST_DET_NONE],
-            Detections.empty(),
-            DoesNotRaise(),
-        ),  # Single weakly-defined detection: now correctly treated as empty
-        (
-            [TEST_DET_1, TEST_DET_2],
-            TEST_DET_1_2,
-            DoesNotRaise(),
-        ),  # Fields with same keys
-        (
-            [TEST_DET_1, Detections.empty()],
-            TEST_DET_1,
-            DoesNotRaise(),
-        ),  # single detection with fields
-        (
-            [
-                TEST_DET_1,
-                TEST_DET_ZERO_LENGTH,
-            ],
-            TEST_DET_1,
-            DoesNotRaise(),
-        ),  # Single detection and empty-array fields
-        (
-            [TEST_DET_ZERO_LENGTH, TEST_DET_ZERO_LENGTH],
-            Detections.empty(),
-            DoesNotRaise(),
-        ),  # Zero-length fields: all treated as empty, result is canonical empty
-        (
-            [
-                TEST_DET_1,
-                TEST_DET_NONE,
-            ],
-            TEST_DET_1,
-            DoesNotRaise(),
-        ),  # Empty detection stripped; non-empty detection returned intact
-        # Errors: Non-zero-length differently defined keys & data
-        (
-            [TEST_DET_1, TEST_DET_DIFFERENT_FIELDS],
-            None,
-            pytest.raises(ValueError, match="confidence' fields must be None"),
-        ),  # Non-empty detections with different fields
-        (
-            [TEST_DET_1, TEST_DET_DIFFERENT_DATA],
-            None,
-            pytest.raises(ValueError, match="same keys to merge"),
-        ),  # Non-empty detections with different data keys
-        (
-            [
-                _create_detections(
-                    xyxy=[[10, 10, 20, 20]],
-                    class_id=[1],
-                    mask=[np.zeros((4, 4), dtype=bool)],
-                ),
-                Detections.empty(),
-            ],
-            _create_detections(
-                xyxy=np.array([[10, 10, 20, 20]]),
-                class_id=[1],
-                mask=[np.zeros((4, 4), dtype=bool)],
-            ),
-            DoesNotRaise(),
-        ),  # Segmentation + Empty
-        # Metadata
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    class_id=np.array([1]),
-                    metadata={"source": "camera1"},
-                ),
-                Detections.empty(),
-            ],
-            Detections(
-                xyxy=np.array([[10, 10, 20, 20]]),
-                class_id=np.array([1]),
-                metadata={"source": "camera1"},
-            ),
-            DoesNotRaise(),
-        ),  # Metadata merge with empty detections
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    class_id=np.array([1]),
-                    metadata={"source": "camera1"},
-                ),
-                Detections(xyxy=np.array([[30, 30, 40, 40]]), class_id=np.array([2])),
-            ],
-            None,
-            pytest.raises(ValueError, match="metadata dictionaries must have the same"),
-        ),  # Empty and non-empty metadata
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    class_id=np.array([1]),
-                    metadata={"source": "camera1"},
-                )
-            ],
-            Detections(
-                xyxy=np.array([[10, 10, 20, 20]]),
-                class_id=np.array([1]),
-                metadata={"source": "camera1"},
-            ),
-            DoesNotRaise(),
-        ),  # Single detection with metadata
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    class_id=np.array([1]),
-                    metadata={"source": "camera1"},
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]),
-                    class_id=np.array([2]),
-                    metadata={"source": "camera1"},
-                ),
-            ],
-            Detections(
-                xyxy=np.array([[10, 10, 20, 20], [30, 30, 40, 40]]),
-                class_id=np.array([1, 2]),
-                metadata={"source": "camera1"},
-            ),
-            DoesNotRaise(),
-        ),  # Multiple metadata entries with identical values
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    class_id=np.array([1]),
-                    metadata={"source": "camera1"},
-                ),
-                Detections(
-                    xyxy=np.array([[50, 50, 60, 60]]),
-                    class_id=np.array([3]),
-                    metadata={"source": "camera2"},
-                ),
-            ],
-            None,
-            pytest.raises(
-                ValueError, match="Conflicting metadata for key: 'source'\\."
-            ),
-        ),  # Different metadata values
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    metadata={"source": "camera1", "resolution": "1080p"},
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]),
-                    metadata={"source": "camera1", "resolution": "1080p"},
-                ),
-            ],
-            Detections(
-                xyxy=np.array([[10, 10, 20, 20], [30, 30, 40, 40]]),
-                metadata={"source": "camera1", "resolution": "1080p"},
-            ),
-            DoesNotRaise(),
-        ),  # Large metadata with multiple identical entries
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]), metadata={"source": "camera1"}
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]), metadata={"source": ["camera1"]}
-                ),
-            ],
-            None,
-            pytest.raises(ValueError, match="metadata for key: 'source'"),
-        ),  # Inconsistent types in metadata values
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]), metadata={"source": "camera1"}
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]), metadata={"location": "indoor"}
-                ),
-            ],
-            None,
-            pytest.raises(ValueError, match="same keys to merge"),
-        ),  # Metadata key mismatch
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    metadata={
-                        "source": "camera1",
-                        "settings": {"resolution": "1080p", "fps": 30},
-                    },
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]),
-                    metadata={
-                        "source": "camera1",
-                        "settings": {"resolution": "1080p", "fps": 30},
-                    },
-                ),
-            ],
-            Detections(
-                xyxy=np.array([[10, 10, 20, 20], [30, 30, 40, 40]]),
-                metadata={
-                    "source": "camera1",
-                    "settings": {"resolution": "1080p", "fps": 30},
-                },
-            ),
-            DoesNotRaise(),
-        ),  # multi-field metadata
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    metadata={"calibration_matrix": np.array([[1, 0], [0, 1]])},
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]),
-                    metadata={"calibration_matrix": np.array([[1, 0], [0, 1]])},
-                ),
-            ],
-            Detections(
-                xyxy=np.array([[10, 10, 20, 20], [30, 30, 40, 40]]),
-                metadata={"calibration_matrix": np.array([[1, 0], [0, 1]])},
-            ),
-            DoesNotRaise(),
-        ),  # Identical 2D numpy arrays in metadata
-        (
-            [
-                Detections(
-                    xyxy=np.array([[10, 10, 20, 20]]),
-                    metadata={"calibration_matrix": np.array([[1, 0], [0, 1]])},
-                ),
-                Detections(
-                    xyxy=np.array([[30, 30, 40, 40]]),
-                    metadata={"calibration_matrix": np.array([[2, 0], [0, 2]])},
-                ),
-            ],
-            None,
-            pytest.raises(ValueError, match="calibration_matrix"),
-        ),  # Mismatching 2D numpy arrays in metadata
-    ],
-)
-def test_merge(
-    detections_list: list[Detections],
-    expected_result: Detections | None,
-    exception: Exception,
-) -> None:
-    with exception:
-        result = Detections.merge(detections_list=detections_list)
-        assert result == expected_result, f"Expected: {expected_result}, Got: {result}"
-
-
-class TestMergeMixedMasks:
-    """Detections.merge with a mix of dense ndarray and CompactMask inputs."""
-
-    IMG_SHAPE = (50, 50)
-
-    def _make_dense_det(
-        self,
-        xyxy: list[list[int]],
-        fill_boxes: bool = True,
-    ) -> Detections:
-        """Return Detections with a dense bool mask stack."""
-        n = len(xyxy)
-        h, w = self.IMG_SHAPE
-        masks = np.zeros((n, h, w), dtype=bool)
-        if fill_boxes:
-            for i, (x1, y1, x2, y2) in enumerate(xyxy):
-                masks[i, y1 : y2 + 1, x1 : x2 + 1] = True
-        return Detections(
-            xyxy=np.array(xyxy, dtype=np.float32),
-            mask=masks,
-            confidence=np.ones(n, dtype=np.float32) * 0.9,
-            class_id=np.arange(n, dtype=int),
-        )
-
-    def _make_compact_det(
-        self,
-        xyxy: list[list[int]],
-        fill_boxes: bool = True,
-    ) -> Detections:
-        """Return Detections with a CompactMask."""
-        dense_det = self._make_dense_det(xyxy, fill_boxes)
-        cm = CompactMask.from_dense(
-            np.asarray(dense_det.mask, dtype=bool), dense_det.xyxy, self.IMG_SHAPE
-        )
-        dense_det.mask = cm
-        return dense_det
-
-    def test_mixed_result_is_compact_mask(self) -> None:
-        """merge([dense, compact]) returns a CompactMask, not ndarray."""
-        det_dense = self._make_dense_det([[5, 5, 15, 15]])
-        det_compact = self._make_compact_det([[20, 20, 35, 35]])
-        result = Detections.merge([det_dense, det_compact])
-        assert isinstance(result.mask, CompactMask)
-
-    def test_mixed_pixel_parity_with_all_dense(self) -> None:
-        """merge([dense, compact]) produces the same pixels as merge([dense, dense])."""
-        xyxy_a = [[5, 5, 15, 15]]
-        xyxy_b = [[20, 20, 35, 35]]
-        det_dense_a = self._make_dense_det(xyxy_a)
-        det_dense_b = self._make_dense_det(xyxy_b)
-        det_compact_b = self._make_compact_det(xyxy_b)
-
-        all_dense = Detections.merge([det_dense_a, det_dense_b])
-        mixed = Detections.merge([det_dense_a, det_compact_b])
-
-        assert isinstance(mixed.mask, CompactMask)
-        np.testing.assert_array_equal(mixed.mask.to_dense(), np.asarray(all_dense.mask))
-        assert mixed.mask.image_shape == self.IMG_SHAPE
-
-    def test_mixed_compact_first_pixel_parity(self) -> None:
-        """merge([compact, dense]) order: compact input first still gives parity."""
-        xyxy_a = [[5, 5, 15, 15]]
-        xyxy_b = [[20, 20, 35, 35]]
-        det_compact_a = self._make_compact_det(xyxy_a)
-        det_dense_b = self._make_dense_det(xyxy_b)
-        det_dense_a = self._make_dense_det(xyxy_a)
-        det_dense_b2 = self._make_dense_det(xyxy_b)
-
-        all_dense = Detections.merge([det_dense_a, det_dense_b2])
-        mixed = Detections.merge([det_compact_a, det_dense_b])
-
-        assert isinstance(mixed.mask, CompactMask)
-        np.testing.assert_array_equal(mixed.mask.to_dense(), np.asarray(all_dense.mask))
-        assert mixed.mask.image_shape == self.IMG_SHAPE
-
-    def test_mixed_fields_remain_aligned(self) -> None:
-        """confidence, class_id, xyxy stay in order after mixed merge."""
-        det_dense = self._make_dense_det([[1, 1, 10, 10]])
-        det_compact = self._make_compact_det([[30, 30, 40, 40]])
-        det_dense.confidence = np.array([0.1])
-        det_dense.class_id = np.array([1])
-        det_compact.confidence = np.array([0.9])
-        det_compact.class_id = np.array([9])
-
-        result = Detections.merge([det_dense, det_compact])
-
-        np.testing.assert_array_equal(result.confidence, [0.1, 0.9])
-        np.testing.assert_array_equal(result.class_id, [1, 9])
-        np.testing.assert_array_equal(result.xyxy, [[1, 1, 10, 10], [30, 30, 40, 40]])
-
-    def test_mixed_many_dense_one_compact(self) -> None:
-        """Multiple dense + single compact → CompactMask with all masks."""
-        xyxy_list = [[0, 0, 5, 5], [6, 6, 11, 11], [12, 12, 17, 17]]
-        det_d1 = self._make_dense_det([xyxy_list[0]])
-        det_d2 = self._make_dense_det([xyxy_list[1]])
-        det_c = self._make_compact_det([xyxy_list[2]])
-        det_all_dense = self._make_dense_det(xyxy_list)
-
-        result = Detections.merge([det_d1, det_d2, det_c])
-
-        assert isinstance(result.mask, CompactMask)
-        assert len(result) == 3
-        np.testing.assert_array_equal(
-            result.mask.to_dense(), np.asarray(det_all_dense.mask)
-        )
-
-    def test_mixed_compact_image_shape_mismatch_raises(self) -> None:
-        """merge with CompactMasks of different image_shapes raises ValueError."""
-        h, w = self.IMG_SHAPE
-        masks_a = np.zeros((1, h, w), dtype=bool)
-        masks_b = np.zeros((1, h + 10, w + 10), dtype=bool)
-        xyxy_a = np.array([[5.0, 5.0, 15.0, 15.0]])
-        xyxy_b = np.array([[5.0, 5.0, 15.0, 15.0]])
-        cm_a = CompactMask.from_dense(masks_a, xyxy_a, (h, w))
-        cm_b = CompactMask.from_dense(masks_b, xyxy_b, (h + 10, w + 10))
-        det_a = Detections(xyxy=xyxy_a, mask=cm_a, class_id=np.array([0]))
-        det_b = Detections(xyxy=xyxy_b, mask=cm_b, class_id=np.array([1]))
-        with pytest.raises(ValueError, match="image shapes"):
-            Detections.merge([det_a, det_b])
-
-    def test_mixed_dense_shape_mismatch_raises(self) -> None:
-        """Dense mask (H', W') ≠ CompactMask image_shape raises ValueError."""
-        h, w = self.IMG_SHAPE
-        xyxy = np.array([[5.0, 5.0, 15.0, 15.0]])
-        masks_compact = np.zeros((1, h, w), dtype=bool)
-        cm = CompactMask.from_dense(masks_compact, xyxy, (h, w))
-        det_compact = Detections(xyxy=xyxy, mask=cm, class_id=np.array([0]))
-        # Dense mask with a different image size than the compact one.
-        wrong_h, wrong_w = h + 8, w + 8
-        masks_dense = np.zeros((1, wrong_h, wrong_w), dtype=bool)
-        det_dense = Detections(xyxy=xyxy, mask=masks_dense, class_id=np.array([1]))
-        with pytest.raises(ValueError, match="image_shape"):
-            Detections.merge([det_compact, det_dense])
-
-    def test_all_dense_unchanged(self) -> None:
-        """All-dense merge is backward compatible: output stays ndarray."""
-        det_a = self._make_dense_det([[0, 0, 10, 10]])
-        det_b = self._make_dense_det([[15, 15, 25, 25]])
-        result = Detections.merge([det_a, det_b])
-        assert isinstance(result.mask, np.ndarray)
-
-    def test_all_compact_unchanged(self) -> None:
-        """All-compact merge output is still CompactMask (no regression)."""
-        det_a = self._make_compact_det([[0, 0, 10, 10]])
-        det_b = self._make_compact_det([[15, 15, 25, 25]])
-        result = Detections.merge([det_a, det_b])
-        assert isinstance(result.mask, CompactMask)
-
-    def test_mixed_dense_out_of_box_pixels_dropped(self) -> None:
-        """Dense True pixels outside xyxy box are dropped after mixed merge.
-
-        from_dense crops each dense mask to its xyxy bounding box — a documented
-        lossy conversion. This test asserts the drop rather than treating it as a
-        regression.
-        """
-        h, w = self.IMG_SHAPE
-        xyxy = [[5, 5, 15, 15]]
-        masks = np.zeros((1, h, w), dtype=bool)
-        masks[0, 5:16, 5:16] = True  # pixels inside the box
-        masks[0, 0, 0] = True  # pixel OUTSIDE the box
-
-        det_dense = Detections(
-            xyxy=np.array(xyxy, dtype=np.float32),
-            mask=masks,
-            confidence=np.array([0.9], dtype=np.float32),
-            class_id=np.array([0]),
-        )
-        det_compact = self._make_compact_det([[20, 20, 35, 35]])
-
-        result = Detections.merge([det_dense, det_compact])
-
-        assert isinstance(result.mask, CompactMask)
-        result_dense = result.mask.to_dense()
-        assert result_dense[0, 10, 10], "in-box pixel preserved"
-        assert not result_dense[0, 0, 0], "out-of-box pixel dropped"
-
-    def test_empty_compact_mask_detections_merge_returns_no_mask(self) -> None:
-        """merge on empty CompactMask-carrying Detections returns mask=None."""
-        h, w = self.IMG_SHAPE
-        cm_empty = CompactMask(
-            [],
-            np.empty((0, 2), dtype=np.int32),
-            np.empty((0, 2), dtype=np.int32),
-            (h, w),
-        )
-        det_a = Detections(xyxy=np.empty((0, 4), dtype=np.float32), mask=cm_empty)
-        det_b = Detections(xyxy=np.empty((0, 4), dtype=np.float32), mask=cm_empty)
-        result = Detections.merge([det_a, det_b])
-        assert result.mask is None
 
 
 @pytest.mark.parametrize(
@@ -964,11 +599,382 @@ def test_get_anchor_coordinates(
     detections: Detections,
     anchor: Position,
     expected_result: np.ndarray,
-    exception: Exception,
+    exception: AbstractContextManager[object],
 ) -> None:
     result = detections.get_anchors_coordinates(anchor)
     with exception:
         assert np.array_equal(result, expected_result)
+
+
+class TestDetectionsIntegerAnchors:
+    @pytest.mark.parametrize(
+        ("dtype", "xyxy", "anchor", "expected"),
+        [
+            pytest.param(
+                np.int16,
+                [20000, 20000, 22000, 22000],
+                Position.CENTER,
+                [21000, 21000],
+                id="int16-center",
+            ),
+            pytest.param(
+                np.int16,
+                [20000, 20000, 22000, 22000],
+                Position.CENTER_LEFT,
+                [20000, 21000],
+                id="int16-center-left",
+            ),
+            pytest.param(
+                np.int16,
+                [20000, 20000, 22000, 22000],
+                Position.CENTER_RIGHT,
+                [22000, 21000],
+                id="int16-center-right",
+            ),
+            pytest.param(
+                np.int16,
+                [20000, 20000, 22000, 22000],
+                Position.TOP_CENTER,
+                [21000, 20000],
+                id="int16-top-center",
+            ),
+            pytest.param(
+                np.int16,
+                [20000, 20000, 22000, 22000],
+                Position.BOTTOM_CENTER,
+                [21000, 22000],
+                id="int16-bottom-center",
+            ),
+            pytest.param(
+                np.int32,
+                [1_500_000_000, 0, 1_700_000_000, 2],
+                Position.CENTER,
+                [1_600_000_000, 1],
+                id="int32-center",
+            ),
+            pytest.param(
+                np.uint16,
+                [60000, 0, 62000, 2],
+                Position.CENTER,
+                [61000, 1],
+                id="uint16-center",
+            ),
+            pytest.param(
+                np.int64,
+                [-(2**63) + 1, 0, 2**63 - 2, 2],
+                Position.CENTER,
+                [-0.5, 1],
+                id="int64-opposite-corners",
+            ),
+            pytest.param(
+                np.int64,
+                [2**62, 0, 2**62 + 2**20, 2],
+                Position.CENTER,
+                [2**62 + 2**19, 1],
+                id="int64-overflow",
+            ),
+            # The exact midpoint 2**62 + 768 lies between float64 neighbours that are
+            # 1024 apart at 2**62, so it rounds to 2**62 + 1024 (float() does the same).
+            pytest.param(
+                np.int64,
+                [2**62 + 512, 0, 2**62 + 1024, 2],
+                Position.CENTER,
+                [float(2**62 + 768), 1],
+                id="int64-overflow-rounding",
+            ),
+            pytest.param(
+                np.uint64,
+                [2**63, 0, 2**63 + 2**20, 2],
+                Position.CENTER,
+                [2**63 + 2**19, 1],
+                id="uint64-overflow",
+            ),
+            pytest.param(
+                np.int64,
+                [-(2**62) - 2**20, 0, -(2**62), 2],
+                Position.CENTER,
+                [-(2**62) - 2**19, 1],
+                id="int64-negative-overflow",
+            ),
+            pytest.param(
+                np.int64,
+                [-(2**63), 0, -(2**63) + 2, 2],
+                Position.CENTER,
+                [float(-(2**63) + 1), 1],
+                id="int64-minimum-pair",
+            ),
+            pytest.param(
+                np.int64,
+                [2**63 - 1, 0, 2**63 - 1, 2],
+                Position.CENTER,
+                [float(2**63 - 1), 1],
+                id="int64-maximum-pair",
+            ),
+            pytest.param(
+                np.uint64,
+                [2**64 - 1, 0, 2**64 - 1, 2],
+                Position.CENTER,
+                [float(2**64 - 1), 1],
+                id="uint64-maximum-pair",
+            ),
+            pytest.param(
+                np.int16,
+                [-20000, 0, -22000, 2],
+                Position.CENTER,
+                [-21000, 1],
+                id="int16-negative-center",
+            ),
+            pytest.param(
+                np.int32,
+                [-1_500_000_000, 0, -1_700_000_000, 2],
+                Position.CENTER,
+                [-1_600_000_000, 1],
+                id="int32-negative-center",
+            ),
+            pytest.param(
+                np.int8,
+                [100, 0, 120, 2],
+                Position.CENTER,
+                [110, 1],
+                id="int8-center",
+            ),
+            pytest.param(
+                np.uint8,
+                [200, 0, 250, 2],
+                Position.CENTER,
+                [225, 1],
+                id="uint8-center",
+            ),
+            pytest.param(
+                np.uint32,
+                [4_000_000_000, 0, 4_200_000_000, 2],
+                Position.CENTER,
+                [4_100_000_000, 1],
+                id="uint32-center",
+            ),
+            pytest.param(
+                np.int16,
+                [1, 2, 4, 7],
+                Position.CENTER,
+                [2.5, 4.5],
+                id="int16-odd-sum",
+            ),
+            pytest.param(
+                np.int32,
+                [1, 2, 4, 7],
+                Position.CENTER,
+                [2.5, 4.5],
+                id="int32-odd-sum",
+            ),
+            pytest.param(
+                np.uint16,
+                [1, 2, 4, 7],
+                Position.CENTER,
+                [2.5, 4.5],
+                id="uint16-odd-sum",
+            ),
+            pytest.param(
+                np.int64,
+                [1, 2, 4, 7],
+                Position.CENTER,
+                [2.5, 4.5],
+                id="int64-odd-sum",
+            ),
+            pytest.param(
+                np.uint64,
+                [1, 2, 4, 7],
+                Position.CENTER,
+                [2.5, 4.5],
+                id="uint64-odd-sum",
+            ),
+            pytest.param(
+                np.int64,
+                [2**62, 2**62, 2**62 + 2**20, 2**62 + 2**20],
+                Position.CENTER_LEFT,
+                [2**62, 2**62 + 2**19],
+                id="int64-overflow-center-left",
+            ),
+            pytest.param(
+                np.int64,
+                [2**62, 2**62, 2**62 + 2**20, 2**62 + 2**20],
+                Position.CENTER_RIGHT,
+                [2**62 + 2**20, 2**62 + 2**19],
+                id="int64-overflow-center-right",
+            ),
+            pytest.param(
+                np.int64,
+                [2**62, 2**62, 2**62 + 2**20, 2**62 + 2**20],
+                Position.TOP_CENTER,
+                [2**62 + 2**19, 2**62],
+                id="int64-overflow-top-center",
+            ),
+            pytest.param(
+                np.int64,
+                [2**62, 2**62, 2**62 + 2**20, 2**62 + 2**20],
+                Position.BOTTOM_CENTER,
+                [2**62 + 2**19, 2**62 + 2**20],
+                id="int64-overflow-bottom-center",
+            ),
+        ],
+    )
+    def test_large_integer_boxes_keep_midpoints(
+        self,
+        dtype: type[np.integer],
+        xyxy: list[int],
+        anchor: Position,
+        expected: list[float],
+    ) -> None:
+        """Anchors of large integer boxes equal the exact midpoint of the corners."""
+        detections = Detections(xyxy=np.array([xyxy], dtype=dtype))
+
+        result = detections.get_anchors_coordinates(anchor)
+
+        np.testing.assert_array_equal(result, [expected])
+
+    @pytest.mark.parametrize(
+        ("dtype", "xyxy", "expected"),
+        [
+            pytest.param(
+                np.int64,
+                [[2**62, 0, 2**62 + 2**20, 2], [0, 0, 10, 4], [1, 2, 3, 4]],
+                [[2**62 + 2**19, 1], [5, 2], [2, 3]],
+                id="int64-overflow-first-row",
+            ),
+            pytest.param(
+                np.int64,
+                [[0, 0, 10, 4], [1, 2, 3, 4], [-(2**62) - 2**20, 0, -(2**62), 2]],
+                [[5, 2], [2, 3], [-(2**62) - 2**19, 1]],
+                id="int64-negative-overflow-last-row",
+            ),
+            pytest.param(
+                np.int64,
+                [
+                    [0, 2**62, 2, 2**62 + 2**20],
+                    [0, 0, 10, 4],
+                    [2**62, 0, 2**62 + 2**20, 2],
+                ],
+                [[1, 2**62 + 2**19], [5, 2], [2**62 + 2**19, 1]],
+                id="int64-overflow-on-one-axis",
+            ),
+            pytest.param(
+                np.uint64,
+                [[2**63, 0, 2**63 + 2**20, 2], [0, 0, 10, 4], [1, 2, 3, 4]],
+                [[2**63 + 2**19, 1], [5, 2], [2, 3]],
+                id="uint64-overflow-first-row",
+            ),
+            pytest.param(
+                np.uint64,
+                [[1, 2, 3, 4], [0, 0, 10, 4], [2**63, 2**63, 2**63 + 2**20, 2**63]],
+                [[2, 3], [5, 2], [2**63 + 2**19, 2**63]],
+                id="uint64-overflow-last-row",
+            ),
+        ],
+    )
+    def test_mixed_overflow_rows_keep_midpoints(
+        self,
+        dtype: type[np.integer],
+        xyxy: list[list[int]],
+        expected: list[list[int]],
+    ) -> None:
+        """Only rows whose corner sum overflows get the exact midpoint."""
+        detections = Detections(xyxy=np.array(xyxy, dtype=dtype))
+
+        result = detections.get_anchors_coordinates(Position.CENTER)
+
+        np.testing.assert_array_equal(result, np.array(expected, dtype=np.float64))
+
+    @pytest.mark.parametrize(
+        "dtype", [np.int16, np.int32, np.int64, np.uint16, np.uint64]
+    )
+    def test_integer_midpoint_anchor_returns_float64(
+        self, dtype: type[np.integer]
+    ) -> None:
+        """Midpoint anchors of integer boxes are `float64`, never truncated."""
+        detections = Detections(xyxy=np.array([[1, 2, 4, 7]], dtype=dtype))
+
+        result = detections.get_anchors_coordinates(Position.CENTER)
+
+        assert result.dtype == np.float64
+
+    @pytest.mark.parametrize(
+        ("dtype", "xyxy", "anchor", "expected"),
+        [
+            # Corner anchors skip midpoint path.
+            pytest.param(
+                np.int16, [1, 2, 4, 7], Position.TOP_LEFT, [1, 2], id="int16-top-left"
+            ),
+            pytest.param(
+                np.int64, [1, 2, 4, 7], Position.TOP_LEFT, [1, 2], id="int64-top-left"
+            ),
+            pytest.param(
+                np.int16,
+                [1, 2, 4, 7],
+                Position.BOTTOM_RIGHT,
+                [4, 7],
+                id="int16-bottom-right",
+            ),
+            pytest.param(
+                np.int64,
+                [1, 2, 4, 7],
+                Position.BOTTOM_RIGHT,
+                [4, 7],
+                id="int64-bottom-right",
+            ),
+            # Floating-point boxes still average in their own dtype.
+            pytest.param(
+                np.float32,
+                [1, 2, 4, 7],
+                Position.CENTER,
+                [2.5, 4.5],
+                id="float32-center",
+            ),
+            pytest.param(
+                np.float16,
+                [32000, 0, 64000, 10],
+                Position.CENTER,
+                [48000, 5],
+                id="float16-large-box-finite-center",
+            ),
+        ],
+    )
+    def test_anchor_keeps_input_dtype(
+        self,
+        dtype: type[np.number],
+        xyxy: list[int],
+        anchor: Position,
+        expected: list[float],
+    ) -> None:
+        """Integer corner and floating midpoint anchors stay finite in input dtype."""
+        detections = Detections(xyxy=np.array([xyxy], dtype=dtype))
+
+        result = detections.get_anchors_coordinates(anchor)
+
+        assert result.dtype == dtype
+        assert np.isfinite(result).all()
+        np.testing.assert_array_equal(result, [expected])
+
+    def test_oriented_anchor_with_integer_xyxy_uses_rotated_body(self) -> None:
+        """OBB data still wins over the integer midpoint path for `xyxy`."""
+        quad = _rotated_rect(100, 100, 120, 36, 35)
+        float_detections = _make_obb_detections([quad], [0.9], [0])
+        integer_detections = _make_obb_detections([quad], [0.9], [0])
+        integer_detections.xyxy = integer_detections.xyxy.astype(np.int64)
+
+        result = integer_detections.get_anchors_coordinates(Position.BOTTOM_CENTER)
+
+        expected = float_detections.get_anchors_coordinates(Position.BOTTOM_CENTER)
+        np.testing.assert_array_equal(result, expected)
+
+    @pytest.mark.parametrize("dtype", [np.int16, np.int64, np.uint64])
+    def test_empty_integer_boxes_return_empty_anchors(
+        self, dtype: type[np.integer]
+    ) -> None:
+        """Zero detections of any integer dtype yield an empty `(0, 2)` array."""
+        detections = Detections(xyxy=np.empty((0, 4), dtype=dtype))
+
+        result = detections.get_anchors_coordinates(Position.CENTER)
+
+        assert result.shape == (0, 2)
 
 
 @pytest.mark.parametrize(
@@ -1014,199 +1020,39 @@ def test_get_anchor_coordinates(
             _create_detections(xyxy=[[10, 10, 20, 20]], data={"test_1": [3]}),
             False,
         ),  # detections with xyxy, and different data field values
+        pytest.param(
+            Detections(xyxy=np.zeros((2, 4)), data={"tags": [[1], [2, 3]]}),
+            Detections(xyxy=np.zeros((2, 4)), data={"tags": [[1], [2, 4]]}),
+            False,
+            id="different-ragged-values",
+        ),
     ],
 )
 def test_equal(
     detections_a: Detections, detections_b: Detections, expected_result: bool
 ) -> None:
+    """Compare detections including per-row data values."""
     assert (detections_a == detections_b) == expected_result
-
-
-@pytest.mark.parametrize(
-    ("detection_1", "detection_2", "expected_result", "exception"),
-    [
-        (
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-            ),
-            DoesNotRaise(),
-        ),  # Merge with self
-        (
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-            ),
-            Detections.empty(),
-            None,
-            pytest.raises(ValueError, match="exactly 1 detected object"),
-        ),  # merge with empty: error
-        (
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30], [40, 40, 60, 60]],
-            ),
-            None,
-            pytest.raises(ValueError, match="Both Detections should have"),
-        ),  # merge with 2+ objects: error
-        (
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-                confidence=[0.1],
-                class_id=[1],
-                mask=[np.array([[1, 1, 0], [1, 1, 0], [0, 0, 0]], dtype=bool)],
-                tracker_id=[1],
-                data={"key_1": [1]},
-            ),
-            _create_detections(
-                xyxy=[[20, 20, 40, 40]],
-                confidence=[0.1],
-                class_id=[2],
-                mask=[np.array([[0, 0, 0], [0, 1, 1], [0, 1, 1]], dtype=bool)],
-                tracker_id=[2],
-                data={"key_2": [2]},
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 40, 40]],
-                confidence=[0.1],
-                class_id=[1],
-                mask=[np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]], dtype=bool)],
-                tracker_id=[1],
-                data={"key_1": [1]},
-            ),
-            DoesNotRaise(),
-        ),  # Same confidence - merge box & mask, tie-break to detection_1
-        (
-            _create_detections(
-                xyxy=[[0, 0, 20, 20]],
-                confidence=[0.1],
-                class_id=[1],
-                mask=[np.array([[1, 1, 0], [1, 1, 0], [0, 0, 0]], dtype=bool)],
-                tracker_id=[1],
-                data={"key_1": [1]},
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 50, 50]],
-                confidence=[0.2],
-                class_id=[2],
-                mask=[np.array([[0, 0, 0], [0, 1, 1], [0, 1, 1]], dtype=bool)],
-                tracker_id=[2],
-                data={"key_2": [2]},
-            ),
-            _create_detections(
-                xyxy=[[0, 0, 50, 50]],
-                confidence=[(1 * 0.1 + 4 * 0.2) / 5],
-                class_id=[2],
-                mask=[np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]], dtype=bool)],
-                tracker_id=[2],
-                data={"key_2": [2]},
-            ),
-            DoesNotRaise(),
-        ),  # Different confidence, different area
-        (
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-                confidence=None,
-                class_id=[1],
-                mask=[np.array([[1, 1, 0], [1, 1, 0], [0, 0, 0]], dtype=bool)],
-                tracker_id=[1],
-                data={"key_1": [1]},
-            ),
-            _create_detections(
-                xyxy=[[20, 20, 40, 40]],
-                confidence=None,
-                class_id=[2],
-                mask=[np.array([[0, 0, 0], [0, 1, 1], [0, 1, 1]], dtype=bool)],
-                tracker_id=[2],
-                data={"key_2": [2]},
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 40, 40]],
-                confidence=None,
-                class_id=[1],
-                mask=[np.array([[1, 1, 0], [1, 1, 1], [0, 1, 1]], dtype=bool)],
-                tracker_id=[1],
-                data={"key_1": [1]},
-            ),
-            DoesNotRaise(),
-        ),  # No confidence at all
-        (
-            _create_detections(
-                xyxy=[[0, 0, 20, 20]],
-                confidence=None,
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-                confidence=[0.2],
-            ),
-            None,
-            pytest.raises(ValueError, match="Field 'confidence'"),
-        ),  # confidence: None + [x]
-        (
-            _create_detections(
-                xyxy=[[0, 0, 20, 20]],
-                mask=[np.array([[1, 1, 0], [1, 1, 0], [0, 0, 0]], dtype=bool)],
-            ),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-                mask=None,
-            ),
-            None,
-            pytest.raises(ValueError, match="Field 'mask'"),
-        ),  # mask: None + [x]
-        (
-            _create_detections(xyxy=[[0, 0, 20, 20]], tracker_id=[1]),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-                tracker_id=None,
-            ),
-            None,
-            pytest.raises(ValueError, match="Field 'tracker_id'"),
-        ),  # tracker_id: None + []
-        (
-            _create_detections(xyxy=[[0, 0, 20, 20]], class_id=[1]),
-            _create_detections(
-                xyxy=[[10, 10, 30, 30]],
-                class_id=None,
-            ),
-            None,
-            pytest.raises(ValueError, match="Field 'class_id'"),
-        ),  # class_id: None + []
-    ],
-)
-def test_merge_inner_detection_object_pair(
-    detection_1: Detections,
-    detection_2: Detections,
-    expected_result: Detections | None,
-    exception: Exception,
-) -> None:
-    with exception:
-        result = merge_inner_detection_object_pair(detection_1, detection_2)
-        assert result == expected_result
 
 
 @pytest.mark.parametrize(
     ("detections", "expected"),
     [
-        (
+        pytest.param(
             Detections.empty(),
             True,
-        ),  # canonical empty
-        (
+            id="canonical-empty",
+        ),
+        pytest.param(
             Detections(
                 xyxy=np.array([[0, 0, 10, 10]]),
                 class_id=np.array([1]),
                 confidence=np.array([0.9]),
             ),
             False,
-        ),  # non-empty, no tracker_id
-        (
+            id="non-empty-no-tracker",
+        ),
+        pytest.param(
             Detections(
                 xyxy=np.array([[0, 0, 10, 10], [0, 0, 20, 30]]),
                 class_id=np.array([1, 2]),
@@ -1214,8 +1060,9 @@ def test_merge_inner_detection_object_pair(
                 tracker_id=np.array([1, 2]),
             )[np.array([False, False])],
             True,
-        ),  # filtered to empty with tracker_id — the regression case from #2195
-        (
+            id="filtered-empty-with-tracker-regression-2195",
+        ),
+        pytest.param(
             Detections(
                 xyxy=np.array([[0, 0, 10, 10], [0, 0, 20, 30]]),
                 class_id=np.array([1, 2]),
@@ -1223,22 +1070,17 @@ def test_merge_inner_detection_object_pair(
                 tracker_id=np.array([1, 2]),
             )[np.array([True, False])],
             False,
-        ),  # one detection remaining after filter
-        (
+            id="one-detection-after-filter",
+        ),
+        pytest.param(
             Detections(
                 xyxy=np.array([[0, 0, 10, 10], [0, 0, 20, 30]]),
                 mask=np.zeros((2, 4, 4), dtype=bool),
                 class_id=np.array([1, 2]),
             )[np.array([False, False])],
             True,
-        ),  # filtered to empty with mask — same bug could affect mask field
-    ],
-    ids=[
-        "canonical_empty",
-        "non_empty_no_tracker",
-        "filtered_empty_with_tracker",
-        "one_remaining_after_filter",
-        "filtered_empty_with_mask",
+            id="filtered-empty-with-mask",
+        ),
     ],
 )
 def test_is_empty(detections: Detections, expected: bool) -> None:
@@ -1246,277 +1088,184 @@ def test_is_empty(detections: Detections, expected: bool) -> None:
     assert detections.is_empty() == expected
 
 
-def test_from_inference_partial_tracker_id_does_not_crash() -> None:
-    """Results where only some predictions carry a tracker_id must not raise."""
-    result = {
-        "image": {"width": 200, "height": 200},
-        "predictions": [
-            {
-                "x": 50,
-                "y": 50,
-                "width": 20,
-                "height": 20,
-                "confidence": 0.9,
-                "class": "a",
-                "class_id": 0,
-                "tracker_id": 7,
-            },
-            {
-                "x": 120,
-                "y": 120,
-                "width": 20,
-                "height": 20,
-                "confidence": 0.8,
-                "class": "b",
-                "class_id": 1,
-            },
+def _region(*boxes: tuple[int, int, int, int]) -> np.ndarray:
+    """Return a 6x8 boolean canvas with the half-open `(x1, y1, x2, y2)` boxes set."""
+    canvas = np.zeros((6, 8), dtype=bool)
+    for x_min, y_min, x_max, y_max in boxes:
+        canvas[y_min:y_max, x_min:x_max] = True
+    return canvas
+
+
+def _mask_detections(mask: np.ndarray, compact: bool = False) -> Detections:
+    """Wrap one `(H, W)` mask in detections whose box spans the whole mask."""
+    height, width = mask.shape
+    xyxy = np.array([[0, 0, width, height]], dtype=np.float32)
+    if compact:
+        masks = CompactMask.from_dense(mask[None], xyxy, image_shape=mask.shape)
+        return Detections(xyxy=xyxy, mask=masks)
+    return Detections(xyxy=xyxy, mask=mask[None])
+
+
+class TestDetectionsComplement:
+    """Tests for Detections.complement."""
+
+    @pytest.mark.parametrize(
+        ("detections", "covered"),
+        [
+            pytest.param(
+                _create_detections(xyxy=[[1, 1, 4, 3]]),
+                _region((1, 1, 4, 3)),
+                id="box",
+            ),
+            pytest.param(
+                _create_detections(xyxy=[[0, 0, 4, 4], [2, 2, 6, 5]]),
+                _region((0, 0, 4, 4), (2, 2, 6, 5)),
+                id="overlapping-boxes",
+            ),
+            pytest.param(
+                _create_detections(xyxy=[[-3, -3, 2, 2]]),
+                _region((0, 0, 2, 2)),
+                id="box-partly-outside",
+            ),
+            pytest.param(
+                _mask_detections(_region((2, 1, 5, 4))),
+                _region((2, 1, 5, 4)),
+                id="dense-mask-wins-over-box",
+            ),
+            pytest.param(
+                _mask_detections(_region((2, 1, 5, 4)), compact=True),
+                _region((2, 1, 5, 4)),
+                id="compact-mask",
+            ),
+            pytest.param(
+                _mask_detections(np.ones((3, 4), dtype=bool)),
+                _region((0, 0, 4, 3)),
+                id="mask-smaller-than-frame",
+            ),
+            pytest.param(
+                _mask_detections(np.ones((6, 8), dtype=bool)),
+                _region((0, 0, 8, 6)),
+                id="fully-covered-frame",
+            ),
+            pytest.param(Detections.empty(), _region(), id="empty"),
         ],
-    }
+    )
+    def test_mask_covers_everything_outside_detections(
+        self, detections: Detections, covered: np.ndarray
+    ) -> None:
+        """The single mask is the inverse of the union of all footprints."""
+        outside = detections.complement(resolution_wh=(8, 6))
 
-    detections = Detections.from_inference(result)
+        np.testing.assert_array_equal(outside.mask, ~covered[None])
 
-    # all detections are kept; tracker_id is dropped rather than misaligned
-    assert len(detections) == 2
-    assert detections.tracker_id is None
-    assert detections.class_id is not None
-    assert np.array_equal(detections.class_id, np.array([0, 1]))
-    assert detections.confidence is not None
-    assert np.array_equal(detections.confidence, np.array([0.9, 0.8]))
-    assert detections.xyxy.shape == (2, 4)
-    assert detections["class_name"] is not None
+    def test_oriented_box_footprint_wins_over_enclosing_box(self) -> None:
+        """Corners of an oriented box's enclosing box stay in the complement."""
+        detections = _make_obb_detections(
+            quads=[_rotated_rect(10, 10, 10, 4, 45)], scores=[0.9], class_ids=[0]
+        )
 
+        outside = detections.complement(resolution_wh=(20, 20))
 
-def test_from_inference_partial_mask_does_not_crash() -> None:
-    """Results where only some predictions carry a mask must not raise."""
-    result = {
-        "image": {"width": 100, "height": 100},
-        "predictions": [
-            {
-                "x": 20,
-                "y": 20,
-                "width": 20,
-                "height": 20,
-                "confidence": 0.9,
-                "class": "a",
-                "class_id": 0,
-                "points": [
-                    {"x": 10, "y": 10},
-                    {"x": 30, "y": 10},
-                    {"x": 30, "y": 30},
-                    {"x": 10, "y": 30},
-                ],
-            },
-            {
-                "x": 70,
-                "y": 70,
-                "width": 20,
-                "height": 20,
-                "confidence": 0.8,
-                "class": "b",
-                "class_id": 1,
-            },
+        x_min, y_min = detections.xyxy[0, :2].astype(int)
+        mask = np.asarray(outside.mask)
+        assert mask[0, y_min, x_min]
+        assert not mask[0, 10, 10]
+
+    @pytest.mark.parametrize("method", ["with_nmm", "with_nms", "with_fusion"])
+    @pytest.mark.parametrize(
+        "layout", [pytest.param((4, 2), id="corners"), pytest.param((8,), id="flat")]
+    )
+    def test_complement_after_oriented_fusion(
+        self, method: str, layout: tuple[int, ...]
+    ) -> None:
+        """The complement excludes the off-centre diamond in either corner layout."""
+        diamond = np.array([[4, 0], [6, 2], [4, 4], [2, 2]], dtype=float) + 0.5
+        detections = _make_obb_detections(
+            quads=[diamond, diamond], scores=[0.9, 0.8], class_ids=[0, 0]
+        )
+        corners = np.asarray(detections.data[ORIENTED_BOX_COORDINATES])
+        detections.data[ORIENTED_BOX_COORDINATES] = corners.reshape(2, *layout)
+        fused = getattr(detections, method)()
+        y, x = np.indices((7, 7))
+
+        outside = fused.complement(resolution_wh=(7, 7))
+
+        np.testing.assert_array_equal(outside.mask, (abs(x - 4) + abs(y - 2) > 2)[None])
+        assert fused.data[ORIENTED_BOX_COORDINATES].shape == (1, *layout)
+
+    @pytest.mark.skipif(
+        np.finfo(np.longdouble).nmant <= np.finfo(np.float64).nmant,
+        reason="longdouble has no extra precision beyond float64",
+    )
+    def test_truncates_flat_corners_before_narrowing(self) -> None:
+        """An edge just below column two leaves that column in the complement."""
+        right = np.nextafter(np.longdouble(2), np.longdouble(0))
+        corners = np.array([[0, 0, right, 0, right, 1, 0, 1]])
+        detections = Detections(
+            xyxy=np.array([[0, 0, right, 1]], dtype=float),
+            data={ORIENTED_BOX_COORDINATES: corners},
+        )
+
+        outside = detections.complement(resolution_wh=(3, 2))
+
+        np.testing.assert_array_equal(outside.mask, [[[False, False, True]] * 2])
+
+    def test_returns_one_frame_sized_row_with_class_zero(self) -> None:
+        """Per-detection values are dropped; the row spans the frame as class 0."""
+        detections = Detections(
+            xyxy=np.array([[1, 1, 3, 3], [4, 4, 6, 6]], dtype=np.float32),
+            confidence=np.array([0.9, 0.8]),
+            class_id=np.array([3, 7]),
+            tracker_id=np.array([1, 2]),
+            data={"class_name": np.array(["cat", "dog"])},
+        )
+
+        outside = detections.complement(resolution_wh=(8, 6))
+
+        assert len(outside) == 1
+        np.testing.assert_array_equal(outside.xyxy, [[0, 0, 8, 6]])
+        np.testing.assert_array_equal(outside.class_id, [0])
+        assert outside.confidence is None
+        assert outside.tracker_id is None
+        assert outside.data == {}
+
+    def test_copies_metadata(self) -> None:
+        """Frame metadata is carried over in a dictionary of its own."""
+        detections = Detections.empty()
+        detections.metadata["frame"] = 5
+
+        outside = detections.complement(resolution_wh=(8, 6))
+
+        assert outside.metadata == {"frame": 5}
+        assert outside.metadata is not detections.metadata
+
+    @pytest.mark.filterwarnings(
+        "ignore::supervision.utils.internal.SupervisionWarnings"
+    )
+    def test_true_width_produces_single_column_mask(self) -> None:
+        """A deprecated True width still covers one column of the empty frame."""
+        outside = Detections.empty().complement(resolution_wh=(True, 6))
+
+        np.testing.assert_array_equal(outside.mask, np.ones((1, 6, 1), dtype=bool))
+
+    @pytest.mark.parametrize(
+        "resolution_wh",
+        [
+            pytest.param((0, 6), id="zero-width"),
+            pytest.param((8, -1), id="negative-height"),
+            pytest.param((8.0, 6.0), id="floats"),
+            pytest.param((False, 6), id="false-width"),
         ],
-    }
-
-    detections = Detections.from_inference(result)
-
-    # all detections are kept; masks are dropped rather than misaligned
-    assert len(detections) == 2
-    assert detections.mask is None
-    assert detections.xyxy.shape == (2, 4)
-
-
-def test_from_inference_empty_class_name_dtype_matches_non_empty() -> None:
-    """Empty and non-empty results should produce string-kind class_name arrays."""
-    empty_result = {"predictions": [], "image": {"width": 100, "height": 100}}
-    non_empty_result = {
-        "predictions": [
-            {
-                "x": 50,
-                "y": 50,
-                "width": 20,
-                "height": 20,
-                "confidence": 0.9,
-                "class": "cat",
-                "class_id": 0,
-            }
-        ],
-        "image": {"width": 100, "height": 100},
-    }
-    empty = Detections.from_inference(empty_result)
-    non_empty = Detections.from_inference(non_empty_result)
-
-    # null-safety: class_name must be an array, not None
-    assert empty["class_name"] is not None
-    assert non_empty["class_name"] is not None
-
-    # dtype kind must match between empty and non-empty paths
-    assert empty["class_name"].dtype.kind == non_empty["class_name"].dtype.kind == "U"
-
-    # all data keys and dtypes must match between empty and non-empty paths
-    assert set(empty.data.keys()) == set(non_empty.data.keys())
-    for key in non_empty.data:
-        assert empty.data[key].dtype.kind == non_empty.data[key].dtype.kind, key
-
-    # concatenation across empty+non-empty must produce a string-kind array
-    concat = np.concatenate([empty["class_name"], non_empty["class_name"]])
-    assert concat.dtype.kind == "U"
-
-
-def test_from_inference_sdk_dict_path_empty_preserves_class_name_dtype() -> None:
-    """SDK objects with .dict() and empty predictions produce string-kind class_name."""
-
-    class _FakeSdkResult:
-        def dict(self, **kwargs: object) -> dict:
-            return {"predictions": [], "image": {"width": 100, "height": 100}}
-
-    detections = Detections.from_inference(_FakeSdkResult())
-    assert detections["class_name"] is not None
-    assert detections["class_name"].dtype.kind == "U"
-
-
-def test_from_inference_compact_masks_default_keeps_dense_mask() -> None:
-    """Default from_inference RLE output should remain a dense ndarray mask."""
-    result = {
-        "predictions": [
-            {
-                "x": 1.5,
-                "y": 1.5,
-                "width": 2.0,
-                "height": 2.0,
-                "confidence": 0.9,
-                "class_id": 0,
-                "class": "person",
-                "rle": {"size": [4, 4], "counts": "52203"},
-            }
-        ],
-        "image": {"width": 4, "height": 4},
-    }
-
-    detections = Detections.from_inference(result)
-
-    assert isinstance(detections.mask, np.ndarray)
-    assert not isinstance(detections.mask, CompactMask)
-
-
-def test_from_inference_compact_masks_matches_dense_default() -> None:
-    """compact_masks=True and False agree when all True pixels are inside the bbox."""
-    result = {
-        "predictions": [
-            {
-                "x": 1.5,
-                "y": 1.5,
-                "width": 2.0,
-                "height": 2.0,
-                "confidence": 0.9,
-                "class_id": 0,
-                "class": "person",
-                "rle_mask": {"size": [4, 4], "counts": "52203"},
-                "tracker_id": 5,
-            }
-        ],
-        "image": {"width": 4, "height": 4},
-    }
-    dense = Detections.from_inference(result)
-
-    compact = Detections.from_inference(result, compact_masks=True)
-
-    assert isinstance(compact.mask, CompactMask)
-    assert dense.mask is not None
-    np.testing.assert_array_equal(compact.mask.to_dense(), dense.mask)
-    np.testing.assert_array_equal(compact.xyxy, dense.xyxy)
-    np.testing.assert_array_equal(compact.confidence, dense.confidence)
-    np.testing.assert_array_equal(compact.class_id, dense.class_id)
-    np.testing.assert_array_equal(compact.tracker_id, dense.tracker_id)
-    np.testing.assert_array_equal(compact["class_name"], dense["class_name"])
-
-
-def test_from_inference_compact_masks_crops_to_detector_bbox() -> None:
-    """compact_masks=True crops masks to the detector bbox; pixels outside are dropped.
-
-    This is the documented behaviour (see Warning in Detections.from_inference):
-    each mask is cropped to its detector bbox, so True pixels outside that box
-    are not stored.  Dense masks are unaffected and preserve the full mask.
-    """
-    # Mask has True at (row=0,col=0) [inside bbox] and (row=3,col=3) [outside bbox].
-    # counts=[0,1,14,1,0]: 0 False, 1 True (pos 0), 14 False, 1 True (pos 15), 0 False.
-    # Bbox x_min=0,y_min=0,x_max=2,y_max=2 (int-truncated) covers cols 0-2, rows 0-2.
-    result = {
-        "predictions": [
-            {
-                "x": 1.0,
-                "y": 1.0,
-                "width": 2.0,
-                "height": 2.0,
-                "confidence": 0.8,
-                "class_id": 0,
-                "class": "cat",
-                "rle_mask": {"size": [4, 4], "counts": [0, 1, 14, 1, 0]},
-            }
-        ],
-        "image": {"width": 4, "height": 4},
-    }
-    dense = Detections.from_inference(result)
-    compact = Detections.from_inference(result, compact_masks=True)
-
-    assert dense.mask is not None
-    assert isinstance(compact.mask, CompactMask)
-    # Dense preserves both True pixels (full-image RLE decode, no cropping).
-    assert dense.mask[0].sum() == 2
-    assert bool(dense.mask[0, 0, 0])
-    assert bool(dense.mask[0, 3, 3])
-    # Compact crops to detector bbox (cols 0-2, rows 0-2): out-of-bbox pixel dropped.
-    compact_dense = compact.mask.to_dense()
-    assert bool(compact_dense[0, 0, 0]), "in-bbox pixel must be preserved"
-    assert not bool(compact_dense[0, 3, 3]), "out-of-bbox pixel silently dropped"
-    assert compact_dense[0].sum() == 1
-
-
-def test_from_inference_compact_masks_multiple_predictions_matches_dense() -> None:
-    """compact_masks=True with N>1 predictions exercises batched from_coco_rle."""
-    result = {
-        "predictions": [
-            {
-                "x": 1.5,
-                "y": 1.5,
-                "width": 3.0,
-                "height": 3.0,
-                "confidence": 0.9,
-                "class_id": 0,
-                "class": "person",
-                "rle_mask": {"size": [4, 4], "counts": "52203"},
-            },
-            {
-                "x": 1.5,
-                "y": 1.5,
-                "width": 3.0,
-                "height": 3.0,
-                "confidence": 0.8,
-                "class_id": 1,
-                "class": "car",
-                "rle_mask": {"size": [4, 4], "counts": [0, 16]},
-            },
-        ],
-        "image": {"width": 4, "height": 4},
-    }
-    dense = Detections.from_inference(result)
-    compact = Detections.from_inference(result, compact_masks=True)
-
-    assert isinstance(compact.mask, CompactMask)
-    assert len(compact) == 2
-    assert dense.mask is not None
-    np.testing.assert_array_equal(compact.mask.to_dense(), dense.mask)
-
-
-def test_from_inference_compact_masks_empty_preserves_data_contract() -> None:
-    """compact_masks=True empty results should keep class_name string dtype."""
-    result = {"predictions": [], "image": {"width": 100, "height": 100}}
-
-    detections = Detections.from_inference(result, compact_masks=True)
-
-    assert detections.mask is None
-    assert detections["class_name"] is not None
-    assert detections["class_name"].dtype.kind == "U"
+    )
+    @pytest.mark.filterwarnings(
+        "ignore::supervision.utils.internal.SupervisionWarnings"
+    )
+    def test_raises_for_invalid_resolution(
+        self, resolution_wh: tuple[Any, Any]
+    ) -> None:
+        """The frame size must be a pair of positive integers."""
+        with pytest.raises(ValueError, match="resolution"):
+            Detections.empty().complement(resolution_wh=resolution_wh)
 
 
 class TestDetectionsToCompactMasks:
@@ -1568,32 +1317,6 @@ class TestDetectionsToCompactMasks:
         assert len(result.mask) == 0
 
 
-def _rotated_rect(
-    cx: float, cy: float, w: float, h: float, angle_deg: float
-) -> np.ndarray:
-    angle = np.deg2rad(angle_deg)
-    cos, sin = np.cos(angle), np.sin(angle)
-    rot = np.array([[cos, -sin], [sin, cos]])
-    corners = np.array(
-        [[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]]
-    )
-    return (corners @ rot.T + [cx, cy]).astype(np.float32)
-
-
-def _make_obb_detections(
-    quads: list[np.ndarray], scores: list[float], class_ids: list[int]
-) -> Detections:
-    """Build OBB Detections from a list of (4, 2) corner arrays."""
-    oriented_boxes = np.stack(quads)
-    xyxy = xyxyxyxy_to_xyxy(oriented_boxes)
-    return Detections(
-        xyxy=xyxy,
-        confidence=np.array(scores, dtype=np.float32),
-        class_id=np.array(class_ids, dtype=int),
-        data={ORIENTED_BOX_COORDINATES: oriented_boxes},
-    )
-
-
 class TestDetectionsObbDispatch:
     """Shared OBB-aware dispatch behaviour for `with_nms` and `with_nmm`."""
 
@@ -1616,50 +1339,6 @@ class TestDetectionsObbDispatch:
 
         assert len(result) == 2
 
-    def test_deprecated_merge_uses_obb_iou_before_merging(self) -> None:
-        """Deprecated inner merge keeps separated OBBs despite overlapping envelopes."""
-        quad_a = _rotated_rect(50, 50, 100, 10, 45)
-        quad_b = _rotated_rect(58, 50, 100, 10, -45)
-        detections_a = _make_obb_detections([quad_a], [0.9], [0])
-        detections_b = _make_obb_detections([quad_b], [0.8], [0])
-
-        obb_iou = oriented_box_iou_batch(
-            detections_a.data[ORIENTED_BOX_COORDINATES],
-            detections_b.data[ORIENTED_BOX_COORDINATES],
-        )[0, 0]
-        aabb_iou = box_iou_batch(detections_a.xyxy, detections_b.xyxy)[0, 0]
-
-        assert obb_iou < 0.5
-        assert aabb_iou > 0.5
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            result = merge_inner_detections_objects(
-                [detections_a, detections_b], threshold=0.5
-            )
-
-        np.testing.assert_array_equal(result.xyxy, detections_a.xyxy)
-
-    def test_deprecated_merge_chain_across_three_with_changing_geometry(self) -> None:
-        """N>2 chain: merge OBB pair, fall back to box IoU for AABB-only detection."""
-        quad_a = _rotated_rect(50, 50, 20, 10, 10)
-        quad_b = _rotated_rect(52, 50, 20, 10, -10)
-        detections_a = _make_obb_detections([quad_a], [0.9], [0])
-        detections_b = _make_obb_detections([quad_b], [0.85], [0])
-        detections_c = Detections(
-            xyxy=np.array([[35, 40, 65, 60]], dtype=np.float32),
-            confidence=np.array([0.7], dtype=np.float32),
-            class_id=np.array([0], dtype=int),
-        )
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            result = merge_inner_detections_objects(
-                [detections_a, detections_b, detections_c], threshold=0.3
-            )
-
-        assert len(result) == 1
-        np.testing.assert_array_equal(result.class_id, np.array([0]))
-
     @pytest.mark.parametrize(
         "method",
         [
@@ -1678,168 +1357,6 @@ class TestDetectionsObbDispatch:
         result = getattr(detections, method)(threshold=0.5)
 
         assert len(result) == 1
-
-
-class TestDetectionsOverlapValidation:
-    """`with_nms` and `with_nmm` require confidence and class IDs by default."""
-
-    @pytest.mark.parametrize(
-        "method",
-        [
-            pytest.param("with_nms", id="with_nms"),
-            pytest.param("with_nmm", id="with_nmm"),
-        ],
-    )
-    def test_requires_confidence(self, method: str) -> None:
-        """Missing confidence raises a descriptive `ValueError`."""
-        detections = Detections(
-            xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-            class_id=np.array([0], dtype=int),
-        )
-
-        with pytest.raises(ValueError, match="Detections confidence must be given"):
-            getattr(detections, method)(threshold=0.5)
-
-    @pytest.mark.parametrize(
-        "method",
-        [
-            pytest.param("with_nms", id="with_nms"),
-            pytest.param("with_nmm", id="with_nmm"),
-        ],
-    )
-    def test_requires_class_id_when_not_class_agnostic(self, method: str) -> None:
-        """Missing class IDs raise a descriptive `ValueError`."""
-        detections = Detections(
-            xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-            confidence=np.array([0.9], dtype=np.float32),
-        )
-
-        with pytest.raises(ValueError, match="Detections class_id must be given"):
-            getattr(detections, method)(threshold=0.5)
-
-
-class TestDetectionsWithSoftNms:
-    """`Detections.with_soft_nms` — decay semantics, dispatch, non-mutation."""
-
-    def test_requires_confidence(self) -> None:
-        """Missing confidence raises a descriptive `ValueError`."""
-        detections = Detections(
-            xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-            class_id=np.array([0], dtype=int),
-        )
-
-        with pytest.raises(ValueError, match="Detections confidence must be given"):
-            detections.with_soft_nms()
-
-    def test_requires_class_id_when_not_class_agnostic(self) -> None:
-        """Missing class IDs raise a descriptive `ValueError`."""
-        detections = Detections(
-            xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-            confidence=np.array([0.9], dtype=np.float32),
-        )
-
-        with pytest.raises(ValueError, match="Detections class_id must be given"):
-            detections.with_soft_nms()
-
-    def test_rejects_non_positive_sigma(self) -> None:
-        """`sigma` must be strictly greater than 0."""
-        detections = Detections(
-            xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-            confidence=np.array([0.9], dtype=np.float32),
-            class_id=np.array([0], dtype=int),
-        )
-
-        with pytest.raises(ValueError, match="sigma"):
-            detections.with_soft_nms(sigma=0)
-
-    def test_returns_self_for_empty_detections(self) -> None:
-        """Empty input short-circuits without dispatching to Soft-NMS."""
-        detections = Detections.empty()
-
-        result = detections.with_soft_nms()
-
-        assert result is detections
-
-    def test_does_not_mutate_original(self) -> None:
-        """The source `Detections` confidence is untouched after the call."""
-        detections = Detections(
-            xyxy=np.array([[10, 10, 40, 40], [15, 15, 40, 40]], dtype=np.float32),
-            confidence=np.array([0.8, 0.9], dtype=np.float32),
-            class_id=np.array([0, 0], dtype=int),
-        )
-        original_confidence = detections.confidence.copy()
-
-        result = detections.with_soft_nms(sigma=0.2)
-
-        assert result is not detections
-        np.testing.assert_array_equal(detections.confidence, original_confidence)
-        np.testing.assert_almost_equal(result.confidence, [0.07176137, 0.9], decimal=5)
-
-    def test_box_path_class_agnostic(self) -> None:
-        """`class_agnostic=True` skips the class_id requirement for boxes."""
-        detections = Detections(
-            xyxy=np.array([[10, 10, 40, 40], [15, 15, 40, 40]], dtype=np.float32),
-            confidence=np.array([0.8, 0.9], dtype=np.float32),
-        )
-
-        result = detections.with_soft_nms(sigma=0.2, class_agnostic=True)
-
-        np.testing.assert_almost_equal(result.confidence, [0.07176137, 0.9], decimal=5)
-
-    def test_mask_path_dispatch(self) -> None:
-        """Mask data present routes through `mask_soft_non_max_suppression`."""
-        masks = np.zeros((2, 4, 4), dtype=bool)
-        masks[:, :2, :2] = True
-        detections = Detections(
-            xyxy=np.array([[0, 0, 4, 4], [0, 0, 4, 4]], dtype=np.float32),
-            confidence=np.array([0.9, 0.8], dtype=np.float32),
-            class_id=np.array([0, 0], dtype=int),
-            mask=masks,
-        )
-
-        result = detections.with_soft_nms(sigma=0.5)
-
-        np.testing.assert_almost_equal(result.confidence, [0.9, 0.10826823], decimal=5)
-        assert result.mask is not detections.mask
-
-    def test_single_mask_self_decay_class_agnostic(self) -> None:
-        """A single class-agnostic mask detection is left undecayed (no peer)."""
-        masks = np.zeros((1, 4, 4), dtype=bool)
-        masks[:, :2, :2] = True
-        detections = Detections(
-            xyxy=np.array([[0, 0, 4, 4]], dtype=np.float32),
-            confidence=np.array([0.8], dtype=np.float32),
-            mask=masks,
-        )
-
-        result = detections.with_soft_nms(sigma=0.5, class_agnostic=True)
-
-        np.testing.assert_almost_equal(result.confidence, [0.8], decimal=5)
-
-    def test_score_threshold_filters_to_subset(self) -> None:
-        """`score_threshold` drops decayed detections, producing a real subset."""
-        detections = Detections(
-            xyxy=np.array([[10, 10, 40, 40], [15, 15, 40, 40]], dtype=np.float32),
-            confidence=np.array([0.8, 0.9], dtype=np.float32),
-            class_id=np.array([0, 0], dtype=int),
-        )
-
-        result = detections.with_soft_nms(sigma=0.2, score_threshold=0.5)
-
-        assert len(result) == 1
-        np.testing.assert_almost_equal(result.confidence, [0.9], decimal=5)
-
-    def test_none_score_threshold_keeps_all_detections(self) -> None:
-        """Default `score_threshold=None` never drops a detection."""
-        detections = Detections(
-            xyxy=np.array([[10, 10, 40, 40], [15, 15, 40, 40]], dtype=np.float32),
-            confidence=np.array([0.8, 0.9], dtype=np.float32),
-            class_id=np.array([0, 0], dtype=int),
-        )
-
-        result = detections.with_soft_nms(sigma=0.2)
-
-        assert len(result) == 2
 
 
 class TestGetAnchorsObbDispatch:
@@ -1867,6 +1384,12 @@ class TestGetAnchorsObbDispatch:
         anchor_b = det_b.get_anchors_coordinates(Position.BOTTOM_CENTER)
         assert not np.allclose(anchor_a, anchor_b)
 
+    def test_center_of_mass_of_empty_detections_has_no_anchors(self) -> None:
+        """An empty batch without a mask returns no anchors instead of raising."""
+        anchors = Detections.empty().get_anchors_coordinates(Position.CENTER_OF_MASS)
+
+        assert anchors.shape == (0, 2)
+
     def test_center_of_mass_still_requires_mask(self) -> None:
         """OBB data must not divert `CENTER_OF_MASS` away from the mask path."""
         detections = _make_obb_detections(
@@ -1889,797 +1412,241 @@ class TestGetAnchorsObbDispatch:
         assert result.shape == (1, 2)
 
 
-class TestMergeObbCorners:
-    """_merge_obb_corners"""
+_EMPTY_MASK_IMAGE_SHAPE = (60, 80)
 
+
+_EMPTY_MASK_XYXY = np.array(
+    [[20, 10, 29, 19], [40, 20, 60, 50], [50, 40, 55, 43]], dtype=np.float32
+)
+
+
+def _make_masks_with_one_empty() -> np.ndarray:
+    """Build three dense masks whose middle mask has no pixels."""
+    masks = np.zeros((3, *_EMPTY_MASK_IMAGE_SHAPE), dtype=bool)
+    masks[0, 10:20, 20:30] = True
+    masks[2, 40:44, 50:56] = True
+    return masks
+
+
+def _make_mask_container(masks: np.ndarray, xyxy: np.ndarray, compact: bool) -> Any:
+    """Return `masks` as a dense array or as a `CompactMask`."""
+    if compact:
+        return CompactMask.from_dense(masks, xyxy, _EMPTY_MASK_IMAGE_SHAPE)
+    return masks
+
+
+class TestGetAnchorsCenterOfMassEmptyMask:
+    """`get_anchors_coordinates(CENTER_OF_MASS)` for detections with empty masks."""
+
+    def test_empty_mask_preserves_large_box_center(self) -> None:
+        """A uint64 box center above the signed integer range remains representable."""
+        xyxy = np.array([[2**63, 0, 2**63 + 2**20, 2]], dtype=np.uint64)
+        detections = Detections(xyxy=xyxy, mask=np.zeros((1, 5, 5), dtype=bool))
+
+        anchors = detections.get_anchors_coordinates(Position.CENTER_OF_MASS)
+
+        np.testing.assert_array_equal(anchors, [[float(2**63 + 2**19), 1.0]])
+
+    @pytest.mark.parametrize("compact", [False, True])
     @pytest.mark.parametrize(
-        ("corners_list", "expected"),
+        ("xyxy", "masks", "expected"),
         [
+            # Single empty mask is anchored at its box center, not at (0, 0).
             pytest.param(
-                [np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32)],
-                np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                id="single-box-passthrough",
+                np.array([[40, 20, 60, 50]], dtype=np.float32),
+                np.zeros((1, *_EMPTY_MASK_IMAGE_SHAPE), dtype=bool),
+                [[50, 35]],
+                id="single-empty-mask",
+            ),
+            # Non-empty masks keep their centroids; only empty one uses its box.
+            pytest.param(
+                _EMPTY_MASK_XYXY,
+                _make_masks_with_one_empty(),
+                [[25, 15], [50, 35], [53, 42]],
+                id="mixed-batch",
             ),
             pytest.param(
-                [
-                    np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                    np.array([[2, 2], [12, 2], [12, 7], [2, 7]], dtype=np.float32),
-                ],
-                np.array([[0, 0], [12, 0], [12, 7], [0, 7]], dtype=np.float32),
-                id="two-axis-aligned",
-            ),
-            pytest.param(
-                [
-                    _rotated_rect(50, 50, 40, 10, 45),
-                    _rotated_rect(55, 55, 40, 10, 45),
-                ],
-                None,
-                id="two-same-angle",
-            ),
-            pytest.param(
-                [
-                    _rotated_rect(50, 50, 40, 10, 30),
-                    _rotated_rect(55, 50, 40, 10, -15),
-                ],
-                None,
-                id="two-different-angles",
-            ),
-            pytest.param(
-                [
-                    np.array([[0, 0], [20, 0], [20, 10], [0, 10]], dtype=np.float32),
-                    np.array([[5, 5], [25, 5], [25, 15], [5, 15]], dtype=np.float32),
-                    np.array([[10, 0], [30, 0], [30, 10], [10, 10]], dtype=np.float32),
-                ],
-                np.array([[0, 0], [30, 0], [30, 15], [0, 15]], dtype=np.float32),
-                id="three-boxes-axis-aligned",
-            ),
-            pytest.param(
-                [
-                    np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                    np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                ],
-                np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                id="identical-boxes",
-            ),
-            pytest.param(
-                [
-                    np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                    np.array([[3, 3], [7, 3], [7, 3], [3, 3]], dtype=np.float32),
-                ],
-                np.array([[0, 0], [10, 0], [10, 5], [0, 5]], dtype=np.float32),
-                id="degenerate-collinear",
+                _EMPTY_MASK_XYXY,
+                np.zeros((3, *_EMPTY_MASK_IMAGE_SHAPE), dtype=bool),
+                [[24.5, 14.5], [50, 35], [52.5, 41.5]],
+                id="all-empty-batch",
             ),
         ],
     )
-    def test_merge(
-        self, corners_list: list[np.ndarray], expected: np.ndarray | None
-    ) -> None:
-        """Produces correct merged OBB corners."""
-        result = _merge_obb_corners(corners_list)
-        assert result.shape == (4, 2)
-        if expected is not None:
-            assert np.allclose(result, expected, atol=0.5)
-        else:
-            assert result.dtype == np.float32
-
-    @pytest.mark.parametrize(
-        ("dtype", "offset"),
-        [
-            pytest.param(np.uint16, 60_000, id="uint16-near-dtype-max"),
-            pytest.param(np.uint64, 2**40, id="uint64-large-origin"),
-        ],
-    )
-    def test_unsigned_corners_match_float_result(
-        self, dtype: type[np.unsignedinteger], offset: int
-    ) -> None:
-        """Unsigned-integer corners below the origin merge without wrapping."""
-        # Rotated 10x5 rectangles whose second and third corners sit left of
-        # the first, so translating by the origin yields negative deltas.
-        winner = np.array([[0, 0], [-6, 8], [-2, 11], [4, 3]]) + offset
-        other = np.array([[3, 2], [-3, 10], [1, 13], [7, 5]]) + offset
-        corners_unsigned = [winner.astype(dtype), other.astype(dtype)]
-        expected = _merge_obb_corners(
-            [winner.astype(np.float64), other.astype(np.float64)]
-        )
-
-        result = _merge_obb_corners(corners_unsigned)
-
-        assert result.dtype == np.float64
-        assert np.allclose(result - offset, expected - offset, atol=1e-6)
-
-
-class TestMergeDetectionGroup:
-    """_merge_detection_group"""
-
-    @pytest.mark.parametrize(
-        ("detections", "expected_detections"),
-        [
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([1]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                    confidence=np.array([0.9], dtype=np.float32),
-                    class_id=np.array([1]),
-                ),
-                id="single-passthrough",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.7], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.8], dtype=np.float32),
-                    class_id=np.array([0]),
-                ),
-                id="two-aabb-merge",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.8], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[10, 10, 20, 20]], dtype=np.float32),
-                        confidence=np.array([0.7], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 20, 20]], dtype=np.float32),
-                    confidence=np.array([0.8], dtype=np.float32),
-                    class_id=np.array([0]),
-                ),
-                id="three-aabb-merge",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                        mask=np.array([[[True, False], [False, False]]], dtype=bool),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.7], dtype=np.float32),
-                        class_id=np.array([0]),
-                        mask=np.array([[[False, True], [False, False]]], dtype=bool),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.8], dtype=np.float32),
-                    class_id=np.array([0]),
-                    mask=np.array([[[True, True], [False, False]]], dtype=bool),
-                ),
-                id="two-aabb-with-mask",
-            ),
-            pytest.param(
-                [
-                    _make_obb_detections(
-                        [
-                            np.array(
-                                [[0, 0], [10, 0], [10, 5], [0, 5]],
-                                dtype=np.float32,
-                            )
-                        ],
-                        [0.9],
-                        [0],
-                    ),
-                    _make_obb_detections(
-                        [
-                            np.array(
-                                [[2, 2], [12, 2], [12, 7], [2, 7]],
-                                dtype=np.float32,
-                            )
-                        ],
-                        [0.7],
-                        [0],
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 12, 7]], dtype=np.float32),
-                    confidence=np.array([0.8], dtype=np.float32),
-                    class_id=np.array([0]),
-                ),
-                id="two-obb-axis-aligned",
-            ),
-            pytest.param(
-                [
-                    _make_obb_detections(
-                        [_rotated_rect(50, 50, 40, 10, 45)], [0.9], [0]
-                    ),
-                    _make_obb_detections(
-                        [_rotated_rect(55, 55, 40, 10, 45)], [0.8], [0]
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[32.32, 32.32, 72.68, 72.68]], dtype=np.float32),
-                    confidence=np.array([0.85], dtype=np.float32),
-                    class_id=np.array([0]),
-                ),
-                id="two-obb-rotated",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([1]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.5], dtype=np.float32),
-                        class_id=np.array([2]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.7], dtype=np.float32),
-                    class_id=np.array([1]),
-                ),
-                id="winner-takes-class-id",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                        tracker_id=np.array([42]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.5], dtype=np.float32),
-                        class_id=np.array([0]),
-                        tracker_id=np.array([99]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.7], dtype=np.float32),
-                    class_id=np.array([0]),
-                    tracker_id=np.array([42]),
-                ),
-                id="winner-takes-tracker-id",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                        data={"class_name": np.array(["cat"])},
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.5], dtype=np.float32),
-                        class_id=np.array([1]),
-                        data={"class_name": np.array(["dog"])},
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.7], dtype=np.float32),
-                    class_id=np.array([0]),
-                    data={"class_name": np.array(["cat"])},
-                ),
-                id="winner-takes-data",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=None,
-                        class_id=np.array([0]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=None,
-                        class_id=np.array([0]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=None,
-                    class_id=np.array([0]),
-                ),
-                id="no-confidence",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=None,
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.7], dtype=np.float32),
-                        class_id=None,
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.8], dtype=np.float32),
-                    class_id=None,
-                ),
-                id="no-class-id",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                        data={"score": np.array([1.5])},
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.5], dtype=np.float32),
-                        class_id=np.array([0]),
-                        data={"score": np.array([2.5])},
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.7], dtype=np.float32),
-                    class_id=np.array([0]),
-                    data={"score": np.array([1.5])},
-                ),
-                id="custom-data-field-preserved",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 5, 5]], dtype=np.float32),
-                        confidence=np.array([0.7], dtype=np.float32),
-                        class_id=np.array([0]),
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                    confidence=np.array([0.9], dtype=np.float32),
-                    class_id=np.array([0]),
-                ),
-                id="zero-area-box-in-group",
-            ),
-            pytest.param(
-                [
-                    Detections(
-                        xyxy=np.array([[0, 0, 10, 10]], dtype=np.float32),
-                        confidence=np.array([0.9], dtype=np.float32),
-                        class_id=np.array([0]),
-                        metadata={"source": "model_a"},
-                    ),
-                    Detections(
-                        xyxy=np.array([[5, 5, 15, 15]], dtype=np.float32),
-                        confidence=np.array([0.7], dtype=np.float32),
-                        class_id=np.array([0]),
-                        metadata={"source": "model_a"},
-                    ),
-                ],
-                Detections(
-                    xyxy=np.array([[0, 0, 15, 15]], dtype=np.float32),
-                    confidence=np.array([0.8], dtype=np.float32),
-                    class_id=np.array([0]),
-                ),
-                id="metadata-merge",
-            ),
-        ],
-    )
-    def test_merge(
+    def test_empty_masks_anchored_at_box_centers(
         self,
-        detections: list[Detections],
-        expected_detections: Detections,
+        xyxy: np.ndarray,
+        masks: np.ndarray,
+        expected: list[list[float]],
+        compact: bool,
     ) -> None:
-        """Merges detection group correctly."""
-        result = _merge_detection_group(detections)
-        assert len(result) == 1
-        assert np.allclose(result.xyxy, expected_detections.xyxy, atol=0.5)
-        if expected_detections.confidence is not None:
-            assert np.allclose(
-                result.confidence, expected_detections.confidence, atol=1e-3
-            )
-        else:
-            assert result.confidence is None
-        if expected_detections.class_id is not None:
-            assert np.array_equal(result.class_id, expected_detections.class_id)
-        else:
-            assert result.class_id is None
-        if expected_detections.tracker_id is not None:
-            assert np.array_equal(result.tracker_id, expected_detections.tracker_id)
-        else:
-            assert result.tracker_id is None
-        if expected_detections.mask is not None:
-            assert np.array_equal(result.mask, expected_detections.mask)
-        else:
-            assert result.mask is None
-        for key, val in expected_detections.data.items():
-            assert np.array_equal(result.data[key], val)
-        if ORIENTED_BOX_COORDINATES in result.data:
-            corners = result.data[ORIENTED_BOX_COORDINATES]
-            assert np.allclose(result.xyxy, xyxyxyxy_to_xyxy(corners), atol=1e-5)
-
-
-class TestDetectionsWithNMM:
-    """NMM-specific behaviour tests for `Detections.with_nmm`."""
-
-    @pytest.mark.parametrize(
-        (
-            "corners",
-            "confidence",
-            "class_ids",
-            "iou_threshold",
-            "class_agnostic",
-            "overlap_metric",
-            "expected_corners",
-            "expected_confidence",
-            "exception",
-        ),
-        [
-            pytest.param(
-                [
-                    [[10, 10], [50, 10], [50, 30], [10, 30]],
-                    [[11, 11], [51, 11], [51, 31], [11, 31]],
-                ],
-                [0.9, 0.85],
-                [0, 0],
-                0.5,
-                False,
-                OverlapMetric.IOU,
-                [[[10, 10], [51, 10], [51, 31], [10, 31]]],
-                [0.875],
-                DoesNotRaise(),
-                id="axis-aligned-merge",
-            ),
-            pytest.param(
-                [
-                    _rotated_rect(50, 50, 40, 10, 45).tolist(),
-                    _rotated_rect(55, 55, 40, 10, 45).tolist(),
-                ],
-                [0.9, 0.8],
-                [0, 0],
-                0.3,
-                False,
-                OverlapMetric.IOU,
-                [[[39.39, 32.32], [72.68, 65.61], [65.61, 72.68], [32.32, 39.39]]],
-                [0.85],
-                DoesNotRaise(),
-                id="rotated-45deg-merge",
-            ),
-            pytest.param(
-                [
-                    [[0, 0], [20, 0], [20, 10], [0, 10]],
-                    [[5, 5], [25, 5], [25, 15], [5, 15]],
-                    [[10, 0], [30, 0], [30, 10], [10, 10]],
-                ],
-                [0.9, 0.8, 0.7],
-                [0, 0, 0],
-                0.2,
-                False,
-                OverlapMetric.IOU,
-                [[[0, 0], [30, 0], [30, 15], [0, 15]]],
-                [0.8],
-                DoesNotRaise(),
-                id="three-group-merge",
-            ),
-            pytest.param(
-                [
-                    [[10, 10], [50, 10], [50, 30], [10, 30]],
-                ],
-                [0.9],
-                [0],
-                0.5,
-                False,
-                OverlapMetric.IOU,
-                [[[10, 10], [50, 10], [50, 30], [10, 30]]],
-                [0.9],
-                DoesNotRaise(),
-                id="single-passthrough",
-            ),
-            pytest.param(
-                [
-                    [[0, 0], [30, 0], [30, 20], [0, 20]],
-                    [[5, 5], [35, 5], [35, 25], [5, 25]],
-                ],
-                [0.9, 0.8],
-                [0, 1],
-                0.3,
-                True,
-                OverlapMetric.IOU,
-                [[[0, 0], [35, 0], [35, 25], [0, 25]]],
-                [0.85],
-                DoesNotRaise(),
-                id="class-agnostic",
-            ),
-            pytest.param(
-                [
-                    [[0, 0], [40, 0], [40, 30], [0, 30]],
-                    [[10, 10], [30, 10], [30, 20], [10, 20]],
-                ],
-                [0.9, 0.8],
-                [0, 0],
-                0.3,
-                False,
-                OverlapMetric.IOS,
-                [[[0, 0], [40, 0], [40, 30], [0, 30]]],
-                [0.885714],
-                DoesNotRaise(),
-                id="ios-metric",
-            ),
-            pytest.param(
-                [
-                    _rotated_rect(50, 50, 40, 15, 30).tolist(),
-                    _rotated_rect(55, 50, 40, 15, -15).tolist(),
-                ],
-                [0.9, 0.7],
-                [0, 0],
-                0.2,
-                False,
-                OverlapMetric.IOU,
-                [[[43.65, 20.99], [81.56, 42.88], [62.12, 76.56], [24.21, 54.68]]],
-                [0.813652],
-                DoesNotRaise(),
-                id="mixed-angle-merge",
-            ),
-            pytest.param(
-                [
-                    [[0, 0], [30, 0], [30, 20], [0, 20]],
-                    [[5, 5], [35, 5], [35, 25], [5, 25]],
-                    [[200, 200], [240, 200], [240, 220], [200, 220]],
-                    [[205, 205], [245, 205], [245, 225], [205, 225]],
-                ],
-                [0.9, 0.7, 0.85, 0.6],
-                [0, 0, 0, 0],
-                0.2,
-                False,
-                OverlapMetric.IOU,
-                [
-                    [[0, 0], [35, 0], [35, 25], [0, 25]],
-                    [[200, 200], [245, 200], [245, 225], [200, 225]],
-                ],
-                [0.8, 0.725],
-                DoesNotRaise(),
-                id="two-separate-groups",
-            ),
-            pytest.param(
-                [
-                    [[0, 0], [30, 0], [30, 20], [0, 20]],
-                    [[5, 10], [25, 10], [25, 10], [5, 10]],
-                ],
-                [0.9, 0.7],
-                [0, 0],
-                0.01,
-                False,
-                OverlapMetric.IOU,
-                # A zero-area (collinear) OBB scores IoU 0 (see
-                # test_degenerate_boxes_score_zero), so it cannot group and the
-                # two detections are not merged.
-                [
-                    [[0, 0], [30, 0], [30, 20], [0, 20]],
-                    [[5, 10], [25, 10], [25, 10], [5, 10]],
-                ],
-                [0.9, 0.7],
-                DoesNotRaise(),
-                id="degenerate-collinear-obb",
-            ),
-            pytest.param(
-                None,
-                [0.9, 0.8],
-                [0, 0],
-                0.4,
-                False,
-                OverlapMetric.IOU,
-                None,
-                None,
-                pytest.raises(ValueError, match="corners must have shape"),
-                id="flat-n8-raises",
-            ),
-        ],
-    )
-    def test_obb_nmm_merge(
-        self,
-        corners: list[list[list[float]]] | None,
-        confidence: list[float],
-        class_ids: list[int],
-        iou_threshold: float,
-        class_agnostic: bool,
-        overlap_metric: OverlapMetric,
-        expected_corners: list[list[list[float]]] | None,
-        expected_confidence: list[float] | None,
-        exception: DoesNotRaise,
-    ) -> None:
-        """OBB NMM produces correct geometry and confidence."""
-        if corners is None:
-            xyxy = np.array(
-                [[0, 0, 30, 20], [5, 5, 35, 25]],
-                dtype=np.float32,
-            )
-            flat = np.array(
-                [
-                    [0, 0, 30, 0, 30, 20, 0, 20],
-                    [5, 5, 35, 5, 35, 25, 5, 25],
-                ],
-                dtype=np.float32,
-            )
-            detections = Detections(
-                xyxy=xyxy,
-                confidence=np.array(confidence, dtype=np.float32),
-                class_id=np.array(class_ids),
-                data={ORIENTED_BOX_COORDINATES: flat},
-            )
-        else:
-            corner_arrays = [np.array(corner, dtype=np.float32) for corner in corners]
-            detections = _make_obb_detections(corner_arrays, confidence, class_ids)
-
-        with exception:
-            result = detections.with_nmm(
-                threshold=iou_threshold,
-                class_agnostic=class_agnostic,
-                overlap_metric=overlap_metric,
-            )
-
-            assert expected_confidence is not None
-            assert expected_corners is not None
-            assert len(result) == len(expected_confidence)
-            for i, exp_c in enumerate(expected_confidence):
-                assert result.confidence[i] == pytest.approx(exp_c, abs=1e-3)
-            result_corners = result.data[ORIENTED_BOX_COORDINATES]
-            expected_corner_array = np.array(expected_corners, dtype=np.float32)
-            assert np.allclose(
-                result_corners,
-                expected_corner_array,
-                atol=0.5,
-            )
-
-    def test_obb_nmm_matches_aabb_for_axis_aligned(self) -> None:
-        """Axis-aligned OBB NMM produces same envelope as AABB NMM."""
-        xyxy = np.array([[0, 0, 30, 20], [5, 5, 35, 25]], dtype=np.float32)
-        confidence = np.array([0.9, 0.5], dtype=np.float32)
-        class_id = np.array([0, 0])
-
-        aabb_detections = Detections(
-            xyxy=xyxy,
-            confidence=confidence,
-            class_id=class_id,
-        )
-        obb_detections = _make_obb_detections(
-            [
-                np.array(
-                    [[0, 0], [30, 0], [30, 20], [0, 20]],
-                    dtype=np.float32,
-                ),
-                np.array(
-                    [[5, 5], [35, 5], [35, 25], [5, 25]],
-                    dtype=np.float32,
-                ),
-            ],
-            confidence.tolist(),
-            class_id.tolist(),
-        )
-
-        aabb_result = aabb_detections.with_nmm(threshold=0.4)
-        obb_result = obb_detections.with_nmm(threshold=0.4)
-
-        assert len(aabb_result) == 1
-        assert len(obb_result) == 1
-        assert np.allclose(aabb_result.xyxy, obb_result.xyxy, atol=1e-4)
-
-    def test_staircase_obb_merge_within_union(self) -> None:
-        """Diagonal staircase OBBs: merged AABB equals axis-aligned union."""
-        quads = [
-            np.array(
-                [[0, 0], [20, 0], [20, 20], [0, 20]],
-                dtype=np.float32,
-            ),
-            np.array(
-                [[12, 12], [32, 12], [32, 32], [12, 32]],
-                dtype=np.float32,
-            ),
-            np.array(
-                [[24, 24], [44, 24], [44, 44], [24, 44]],
-                dtype=np.float32,
-            ),
-        ]
-        detections = _make_obb_detections(quads, [0.7, 0.9, 0.8], [0, 0, 0])
-
-        result = detections.with_nmm(threshold=0.05)
-
-        assert len(result) == 1
-        assert np.allclose(result.xyxy, [[0.0, 0.0, 44.0, 44.0]], atol=0.5)
-
-    def test_obb_nmm_empty_detections(self) -> None:
-        """Empty OBB detections return empty result."""
-        dets = Detections(
-            xyxy=np.empty((0, 4), dtype=np.float32),
-            confidence=np.array([], dtype=np.float32),
-            class_id=np.array([], dtype=int),
-            data={ORIENTED_BOX_COORDINATES: np.empty((0, 4, 2), dtype=np.float32)},
-        )
-
-        result = dets.with_nmm(threshold=0.5)
-
-        assert len(result) == 0
-
-    def test_compact_mask_nmm_preserves_full_frame_union(self) -> None:
-        """CompactMask NMM keeps full-frame mask pixels after merging."""
-        masks = np.zeros((2, 10, 10), dtype=bool)
-        masks[0, 1, 1] = True
-        masks[0, 8, 8] = True
-        masks[1, 1, 1] = True
-        masks[1, 7, 7] = True
-        compact_mask = CompactMask.from_dense(
-            masks=masks,
-            xyxy=np.array([[0, 0, 9, 9], [0, 0, 9, 9]], dtype=np.float32),
-            image_shape=(10, 10),
-        )
+        """Empty dense or compact masks fall back to their own box centers."""
         detections = Detections(
-            xyxy=np.array([[0, 0, 1, 1], [0, 0, 1, 1]], dtype=np.float32),
-            mask=compact_mask,
-            confidence=np.array([0.9, 0.8], dtype=np.float32),
-            class_id=np.array([0, 0]),
+            xyxy=xyxy, mask=_make_mask_container(masks, xyxy, compact)
         )
 
-        result = detections.with_nmm(threshold=0.1)
+        anchors = detections.get_anchors_coordinates(Position.CENTER_OF_MASS)
 
-        assert len(result) == 1
-        assert isinstance(result.mask, CompactMask)
-        assert result.mask.bbox_xyxy.tolist() == [[1, 1, 8, 8]]
-        result_mask = result.mask.to_dense()[0]
-        assert result_mask[1, 1]
-        assert result_mask[7, 7]
-        assert result_mask[8, 8]
+        np.testing.assert_array_equal(anchors, expected)
+
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_empty_mask_anchors_use_floating_dtype(self, compact: bool) -> None:
+        """A batch with empty masks uses floats to preserve box centers."""
+        masks = _make_masks_with_one_empty()
+        detections = Detections(
+            xyxy=_EMPTY_MASK_XYXY,
+            mask=_make_mask_container(masks, _EMPTY_MASK_XYXY, compact),
+        )
+
+        anchors = detections.get_anchors_coordinates(Position.CENTER_OF_MASS)
+
+        assert np.issubdtype(anchors.dtype, np.floating)
+
+    def test_non_empty_masks_match_centroid_helper(self) -> None:
+        """Without empty masks the result is exactly the centroid helper output."""
+        masks = _make_masks_with_one_empty()[[0, 2]]
+        detections = Detections(xyxy=_EMPTY_MASK_XYXY[[0, 2]], mask=masks)
+
+        anchors = detections.get_anchors_coordinates(Position.CENTER_OF_MASS)
+
+        np.testing.assert_array_equal(anchors, calculate_masks_centroids(masks))
+
+    def test_other_anchors_ignore_masks(self) -> None:
+        """Anchors other than `CENTER_OF_MASS` are still derived from `xyxy`."""
+        masks = _make_masks_with_one_empty()
+        detections = Detections(xyxy=_EMPTY_MASK_XYXY, mask=masks)
+
+        anchors = detections.get_anchors_coordinates(Position.BOTTOM_CENTER)
+
+        np.testing.assert_array_equal(
+            anchors, [[24.5, 19.0], [50.0, 50.0], [52.5, 43.0]]
+        )
+
+    def test_detections_without_mask_still_raise(self) -> None:
+        """A non-empty batch without a mask keeps raising for `CENTER_OF_MASS`."""
+        detections = Detections(xyxy=_EMPTY_MASK_XYXY)
+
+        with pytest.raises(ValueError, match="without a detection mask"):
+            detections.get_anchors_coordinates(Position.CENTER_OF_MASS)
+
+    def test_empty_mask_with_obb_data_uses_xyxy_center(self) -> None:
+        """An empty mask on an OBB detection falls back to the `xyxy` center."""
+        quad = _rotated_rect(50, 35, 20, 30, 0)
+        detections = _make_obb_detections([quad], [0.9], [0])
+        detections.mask = np.zeros((1, *_EMPTY_MASK_IMAGE_SHAPE), dtype=bool)
+
+        anchors = detections.get_anchors_coordinates(Position.CENTER_OF_MASS)
+
+        np.testing.assert_array_equal(anchors, [[50, 35]])
 
 
 class TestDetectionsArea:
     """Selection order for the `area` property: mask → OBB → AABB."""
 
+    @pytest.mark.parametrize("area_property", ["box_area", "area"])
     @pytest.mark.parametrize(
-        ("width", "height", "angle_deg", "expected_area"),
+        "dtype",
         [
-            pytest.param(20, 10, 0, 200.0, id="axis-aligned"),
-            pytest.param(20, 10, 45, 200.0, id="45-deg rotation"),
-            pytest.param(20, 10, 30, 200.0, id="30-deg rotation"),
-            pytest.param(20, 10, -60, 200.0, id="negative rotation"),
+            pytest.param(np.dtype("<f2"), id="little-endian"),
+            pytest.param(np.dtype(">f2"), id="big-endian"),
         ],
     )
-    def test_uses_oriented_box_corners_when_present(
-        self, width: float, height: float, angle_deg: float, expected_area: float
+    @pytest.mark.parametrize(
+        "box",
+        [
+            pytest.param([0, 0, 256, 256], id="product-overflow"),
+            pytest.param([-65000, -65000, 65000, 65000], id="extent-overflow"),
+            pytest.param([0, 0, 0.0001, 0.0001], id="product-underflow"),
+            pytest.param([0, 0, 10, 10], id="small-box"),
+        ],
+    )
+    def test_half_precision_area_matches_float32(
+        self, box: list[float], area_property: str, dtype: np.dtype
     ) -> None:
-        """Area equals the rotated body's area regardless of rotation, not the AABB."""
-        quad = _rotated_rect(50, 50, width, height, angle_deg)
-        detections = _make_obb_detections([quad], [0.9], [0])
+        """Half-precision coordinates retain finite, nonzero box areas."""
+        xyxy = np.array([box], dtype=dtype)
+        detections = Detections(xyxy=xyxy.copy())
+        reference = Detections(xyxy=xyxy.astype(np.float32))
 
-        assert np.allclose(detections.area, [expected_area])
+        with np.errstate(over="raise", under="raise", invalid="raise"):
+            area = getattr(detections, area_property)
+
+        np.testing.assert_array_equal(area, getattr(reference, area_property))
+        np.testing.assert_array_equal(detections.xyxy, xyxy)
+        assert area.dtype == np.float32
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_wider_float_area_preserves_dtype(self, dtype: type) -> None:
+        """Area calculations preserve existing float32 and float64 results."""
+        detections = Detections(xyxy=np.array([[0, 0, 300, 300]], dtype=dtype))
+
+        area = detections.box_area
+
+        np.testing.assert_array_equal(area, [90000])
+        assert area.dtype == dtype
+
+    def test_half_precision_area_filter_keeps_large_boxes(self) -> None:
+        """Area filtering retains ordinary boxes whose area exceeds float16 range."""
+        detections = Detections(
+            xyxy=np.array([[0, 0, 300, 300], [0, 0, 10, 10]], dtype=np.float16)
+        )
+
+        filtered = detections[np.asarray(detections.area, dtype=np.float64) > 80000.0]
+
+        assert isinstance(filtered, Detections)
+        np.testing.assert_array_equal(filtered.xyxy, [[0, 0, 300, 300]])
+
+    def test_empty_half_precision_area_is_float32(self) -> None:
+        """Empty half-precision boxes produce an empty float32 area array."""
+        detections = Detections(xyxy=np.empty((0, 4), dtype=np.float16))
+
+        area = detections.box_area
+
+        assert area.shape == (0,)
+        assert area.dtype == np.float32
+
+    @pytest.mark.parametrize(
+        ("quads", "expected_areas"),
+        [
+            pytest.param(
+                [_rotated_rect(50, 50, 20, 10, 0)], [200.0], id="axis-aligned"
+            ),
+            pytest.param(
+                [_rotated_rect(50, 50, 20, 10, 45)], [200.0], id="45-deg-rotation"
+            ),
+            pytest.param(
+                [_rotated_rect(50, 50, 20, 10, 30)], [200.0], id="30-deg-rotation"
+            ),
+            pytest.param(
+                [_rotated_rect(50, 50, 20, 10, -60)], [200.0], id="negative-rotation"
+            ),
+            # Four coinciding corners: shoelace formula must not produce NaN or
+            # negative value.
+            pytest.param(
+                [np.full((4, 2), 5.0, dtype=np.float32)],
+                [0.0],
+                id="degenerate-coinciding-corners",
+            ),
+            # Guards against shoelace reduction collapsing across boxes instead of
+            # along per-box corner axis; rotation must not change area.
+            pytest.param(
+                [
+                    _rotated_rect(50, 50, 20, 10, 0),
+                    _rotated_rect(100, 100, 20, 10, 45),
+                    _rotated_rect(150, 150, 30, 5, 30),
+                ],
+                [200.0, 200.0, 150.0],
+                id="batched-boxes",
+            ),
+        ],
+    )
+    def test_oriented_box_area_follows_rotated_body(
+        self, quads: list[np.ndarray], expected_areas: list[float]
+    ) -> None:
+        """Area equals each rotated body's area regardless of rotation, not AABB."""
+        detections = _make_obb_detections(quads, [0.9] * len(quads), [0] * len(quads))
+
+        assert np.allclose(detections.area, expected_areas)
 
     def test_falls_back_to_box_area_without_obb_data(self) -> None:
         """Without ORIENTED_BOX_COORDINATES, area mirrors box_area (AABB)."""
@@ -2692,8 +1659,8 @@ class TestDetectionsArea:
         assert np.allclose(detections.area, detections.box_area)
 
     def test_mask_takes_precedence_over_oriented_box(self) -> None:
-        """When both `mask` and `ORIENTED_BOX_COORDINATES` are present, area is
-        computed from the mask."""
+        """When both `mask` and `ORIENTED_BOX_COORDINATES` are present, area is computed
+        from the mask."""
         mask = np.zeros((40, 40), dtype=bool)
         mask[10:30, 10:25] = True  # 20 rows x 15 cols = 300 pixels
         quad = _rotated_rect(20, 20, 20, 10, 0)  # OBB area = 200
@@ -2707,8 +1674,8 @@ class TestDetectionsArea:
         assert np.allclose(detections.area, [300.0])
 
     def test_empty_detections_with_obb_data_returns_empty_array(self) -> None:
-        """Boundary case: empty Detections carrying an OBB data field must
-        return an empty area array (matches the mask / box_area branches)."""
+        """Boundary case: empty Detections carrying an OBB data field must return an
+        empty area array (matches the mask / box_area branches)."""
         detections = Detections(
             xyxy=np.empty((0, 4), dtype=np.float32),
             class_id=np.array([], dtype=int),
@@ -2717,27 +1684,6 @@ class TestDetectionsArea:
 
         assert detections.area.shape == (0,)
 
-    def test_degenerate_oriented_box_has_zero_area(self) -> None:
-        """An OBB whose four corners coincide has zero area — the shoelace
-        formula must not produce NaN or a negative value."""
-        quad = np.full((4, 2), 5.0, dtype=np.float32)
-        detections = _make_obb_detections([quad], [0.9], [0])
-
-        assert np.allclose(detections.area, [0.0])
-
-    def test_handles_batched_oriented_boxes(self) -> None:
-        """Multiple OBBs in one `Detections` each get their own correct area.
-        Guards against the shoelace reduction collapsing across boxes instead
-        of along the per-box corner axis."""
-        quads = [
-            _rotated_rect(50, 50, 20, 10, 0),  # 200
-            _rotated_rect(100, 100, 20, 10, 45),  # 200 (rotation must not change it)
-            _rotated_rect(150, 150, 30, 5, 30),  # 150
-        ]
-        detections = _make_obb_detections(quads, [0.9, 0.9, 0.9], [0, 0, 0])
-
-        assert np.allclose(detections.area, [200.0, 200.0, 150.0])
-
     @pytest.mark.parametrize(
         "bad_shape",
         [
@@ -2745,7 +1691,9 @@ class TestDetectionsArea:
             pytest.param((1, 3, 2), id="triangle"),
         ],
     )
-    def test_raises_on_malformed_obb_coordinates_shape(self, bad_shape: tuple) -> None:
+    def test_raises_on_malformed_obb_coordinates_shape(
+        self, bad_shape: tuple[int, ...]
+    ) -> None:
         """ValueError when OBB data shape is wrong for area computation."""
         bad_corners = np.zeros(bad_shape, dtype=np.float32)
         detections = Detections(
@@ -2832,3 +1780,354 @@ class TestDetectionsArea:
 
         np.testing.assert_array_equal(detections.area, [expected_area])
         assert detections.area.dtype == np.int64
+
+    @pytest.mark.parametrize(
+        ("dtype", "x_max", "y_max", "expected_area"),
+        [
+            pytest.param(np.int32, 50000, 50000, 2.5e9, id="int32"),
+            pytest.param(np.int16, 300, 300, 90000.0, id="int16"),
+            pytest.param(np.uint16, 300, 300, 90000.0, id="uint16"),
+            pytest.param(np.uint32, 70000, 70000, 4.9e9, id="uint32"),
+        ],
+    )
+    def test_box_area_does_not_overflow_integer_dtypes(
+        self, dtype: type, x_max: int, y_max: int, expected_area: float
+    ) -> None:
+        """Integer box area is computed in float64 so it cannot wrap negative."""
+        detections = Detections(xyxy=np.array([[0, 0, x_max, y_max]], dtype=dtype))
+
+        assert detections.box_area.dtype == np.float64
+        assert detections.box_area[0] == pytest.approx(expected_area)
+
+    @pytest.mark.parametrize(
+        ("dtype", "area_property"),
+        [
+            pytest.param(np.int64, "box_area", id="int64-box-area"),
+            pytest.param(np.int64, "area", id="int64-area"),
+            pytest.param(np.uint64, "box_area", id="uint64-box-area"),
+            pytest.param(np.uint64, "area", id="uint64-area"),
+        ],
+    )
+    def test_integer_area_preserves_large_coordinate_differences(
+        self, dtype: type, area_property: str
+    ) -> None:
+        """Integer AABB areas retain one-unit widths above float64 precision."""
+        origin = 2**53
+        detections = Detections(
+            xyxy=np.array([[origin, 0, origin + 1, 1]], dtype=dtype)
+        )
+
+        area = getattr(detections, area_property)
+
+        assert area.dtype == np.float64
+        np.testing.assert_array_equal(area, [1.0])
+
+    @pytest.mark.parametrize(
+        ("dtype", "x_min", "x_max"),
+        [
+            pytest.param(
+                np.int64,
+                np.iinfo(np.int64).min,
+                np.iinfo(np.int64).max,
+                id="int64-full-range",
+            ),
+            pytest.param(
+                np.uint64,
+                0,
+                np.iinfo(np.uint64).max,
+                id="uint64-full-range",
+            ),
+        ],
+    )
+    def test_integer_box_area_handles_full_coordinate_range(
+        self, dtype: type, x_min: int, x_max: int
+    ) -> None:
+        """Integer area handles coordinate differences spanning a dtype range."""
+        detections = Detections(xyxy=np.array([[x_min, 0, x_max, 1]], dtype=dtype))
+
+        expected = float(int(x_max) - int(x_min))
+
+        np.testing.assert_array_equal(detections.box_area, [expected])
+        np.testing.assert_array_equal(detections.area, [expected])
+
+
+class TestDetectionsBoxAspectRatio:
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            pytest.param(np.int8, id="int8"),
+            pytest.param(np.int16, id="int16"),
+            pytest.param(np.int32, id="int32"),
+            pytest.param(np.int64, id="int64"),
+            pytest.param(np.uint8, id="uint8"),
+            pytest.param(np.uint16, id="uint16"),
+            pytest.param(np.uint32, id="uint32"),
+            pytest.param(np.uint64, id="uint64"),
+        ],
+    )
+    def test_coordinate_differences_do_not_overflow(self, dtype: type) -> None:
+        """Ordered integer boxes retain widths spanning the coordinate dtype."""
+        limits = np.iinfo(dtype)
+        xyxy: np.ndarray = np.array(
+            [[limits.min, 0, limits.max, 20], [0, limits.min, 20, limits.max]],
+            dtype=dtype,
+        )
+        original_xyxy = xyxy.copy()
+        detections = Detections(xyxy=xyxy)
+        span = int(limits.max) - int(limits.min)
+
+        aspect_ratios = detections.box_aspect_ratio
+
+        np.testing.assert_array_equal(aspect_ratios, [span / 20, 20 / span])
+        assert aspect_ratios.dtype == np.float64
+        np.testing.assert_array_equal(detections.xyxy, original_xyxy)
+
+    @pytest.mark.parametrize(
+        ("dtype", "xyxy", "expected"),
+        [
+            # One-unit widths above float64 coordinate precision remain nonzero.
+            pytest.param(
+                np.int64,
+                [[2**53, 2**53, 2**53 + 1, 2**53 + 2]],
+                [0.5],
+                id="int64-narrow-box-at-large-origin",
+            ),
+            pytest.param(
+                np.uint64,
+                [[2**53, 2**53, 2**53 + 1, 2**53 + 2]],
+                [0.5],
+                id="uint64-narrow-box-at-large-origin",
+            ),
+            # Regular and zero-height boxes keep NaN sentinels.
+            pytest.param(
+                np.int32,
+                [[0, 0, 6, 2], [0, 0, 6, 0]],
+                [3.0, np.nan],
+                id="int32-zero-height-nan",
+            ),
+            pytest.param(
+                np.uint32,
+                [[0, 0, 6, 2], [0, 0, 6, 0]],
+                [3.0, np.nan],
+                id="uint32-zero-height-nan",
+            ),
+            pytest.param(
+                np.float16,
+                [[0, 0, 6, 2], [0, 0, 6, 0]],
+                [3.0, np.nan],
+                id="float16-zero-height-nan",
+            ),
+            pytest.param(
+                np.float32,
+                [[0, 0, 6, 2], [0, 0, 6, 0]],
+                [3.0, np.nan],
+                id="float32-zero-height-nan",
+            ),
+            pytest.param(
+                np.float64,
+                [[0, 0, 6, 2], [0, 0, 6, 0]],
+                [3.0, np.nan],
+                id="float64-zero-height-nan",
+            ),
+            # Floating corners retain their coordinate dtype's subtraction rounding.
+            pytest.param(
+                np.float32,
+                [[-(2**24), 0, 1, 1]],
+                [16777216.0],
+                id="float32-subtraction-rounding",
+            ),
+        ],
+    )
+    def test_keeps_exact_float64_ratios(
+        self, dtype: type[np.number], xyxy: list[list[int]], expected: list[float]
+    ) -> None:
+        """Aspect ratios stay exact float64 values, with NaN for zero height."""
+        detections = Detections(xyxy=np.array(xyxy, dtype=dtype))
+
+        aspect_ratios = detections.box_aspect_ratio
+
+        np.testing.assert_array_equal(aspect_ratios, expected)
+        assert aspect_ratios.dtype == np.float64
+
+    def test_empty_boxes_return_empty_ratios(self) -> None:
+        """Empty detections return a one-dimensional float64 array."""
+        detections = Detections.empty()
+
+        aspect_ratios = detections.box_aspect_ratio
+
+        assert aspect_ratios.shape == (0,)
+        assert aspect_ratios.dtype == np.float64
+
+
+class TestDetectionsXyxyValidation:
+    @pytest.mark.parametrize(
+        "invalid_coordinate",
+        [
+            pytest.param(np.nan, id="nan"),
+            pytest.param(np.inf, id="positive-infinity"),
+            pytest.param(-np.inf, id="negative-infinity"),
+        ],
+    )
+    def test_non_finite_xyxy_raises(self, invalid_coordinate: float) -> None:
+        """Detections rejects every non-finite xyxy coordinate."""
+        with pytest.raises(ValueError, match="must contain only finite numeric values"):
+            Detections(xyxy=np.array([[0.0, 0.0, 1.0, invalid_coordinate]]))
+
+    @pytest.mark.parametrize(
+        "xyxy",
+        [
+            pytest.param(np.array([["0", "0", "1", "1"]]), id="string-coordinates"),
+            pytest.param(
+                np.array([[0, 0, 1, "1"]], dtype=object),
+                id="object-coordinates",
+            ),
+        ],
+    )
+    def test_unsupported_xyxy_dtype_raises_value_error(self, xyxy: np.ndarray) -> None:
+        """Detections reports unsupported coordinate dtypes as validation errors."""
+        with pytest.raises(ValueError, match="must contain only finite numeric values"):
+            Detections(xyxy=xyxy)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "box_non_max_suppression",
+        "box_soft_non_max_suppression",
+        "box_non_max_merge",
+    ],
+)
+def test_name_is_public_function(name: str) -> None:
+    """Importing the name from the core module returns the public function."""
+    assert getattr(core, name) is getattr(sv, name)
+
+
+class TestDetectionsFromKeyPoints:
+    """Tests for the conversion from key points.
+
+    Covers :meth:`~supervision.detection.core.Detections.from_key_points`.
+    """
+
+    def test_present_joints_lead_each_row(self) -> None:
+        """A missing middle joint moves to the padding at the end."""
+        key_points = sv.KeyPoints(
+            xy=np.array([[[10, 20], [0, 0], [30, 40]]], np.float32),
+            keypoint_confidence=np.array([[0.9, 0.1, 0.7]], np.float32),
+            visible=np.array([[True, True, False]]),
+        )
+
+        result = sv.Detections.from_key_points(key_points)
+
+        expected = {
+            "keypoints_xy": np.array([[[10, 20], [30, 40], [0, 0]]], np.float32),
+            "keypoints_class_id": np.array([[0, 2, 0]]),
+            "keypoints_class_name": np.array([["0", "2", ""]], dtype=object),
+            "keypoints_confidence": np.array([[0.9, 0.7, 0.0]], np.float32),
+            "keypoints_visible": np.array([[True, False, False]]),
+        }
+        assert result.data.keys() == expected.keys()
+        for key, value in expected.items():
+            np.testing.assert_array_equal(result.data[key], value)
+
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            pytest.param(np.float32, id="float32"),
+            pytest.param(np.float64, id="float64"),
+            pytest.param(np.int32, id="integer"),
+        ],
+    )
+    def test_stored_box_is_used_once(self, dtype: type[np.number]) -> None:
+        """Stored boxes retain their dtype and are removed from `data`."""
+        key_points = sv.KeyPoints(
+            xy=np.ones((1, 2, 2), np.float32),
+            data={"xyxy": np.array([[1, 2, 3, 4]], dtype=dtype)},
+        )
+
+        result = sv.Detections.from_key_points(key_points)
+
+        np.testing.assert_array_equal(result.xyxy, [[1, 2, 3, 4]])
+        assert result.xyxy.dtype == dtype
+        assert "xyxy" not in result.data
+
+    def test_skeleton_without_joints_keeps_its_row(self) -> None:
+        """An object with no usable joint gets a zero box instead of being dropped."""
+        key_points = sv.KeyPoints(xy=np.zeros((1, 2, 2), np.float32))
+
+        result = sv.Detections.from_key_points(key_points)
+
+        np.testing.assert_array_equal(result.xyxy, [[0, 0, 0, 0]])
+
+    def test_result_owns_its_arrays(self) -> None:
+        """Editing the detections leaves the key points unchanged."""
+        key_points = sv.KeyPoints(
+            xy=np.ones((1, 2, 2), np.float32),
+            class_id=np.array([1]),
+            data={"class_name": np.array(["a"]), "crops": [np.zeros(2)]},
+        )
+
+        result = sv.Detections.from_key_points(key_points)
+
+        assert not np.shares_memory(result.class_id, key_points.class_id)
+        assert not np.shares_memory(
+            result.data["class_name"], key_points.data["class_name"]
+        )
+        assert not np.shares_memory(
+            result.data["crops"][0], key_points.data["crops"][0]
+        )
+
+    @pytest.mark.parametrize(
+        "xy_shape",
+        [
+            pytest.param((0, 3, 2), id="no-objects"),
+            pytest.param((0, 0, 2), id="no-objects-no-joints"),
+            pytest.param((2, 0, 2), id="no-joints"),
+        ],
+    )
+    def test_empty_axes_convert(self, xy_shape: tuple[int, int, int]) -> None:
+        """Zero objects or zero joints convert without errors."""
+        key_points = sv.KeyPoints(xy=np.zeros(xy_shape, np.float32))
+
+        result = sv.Detections.from_key_points(key_points)
+
+        assert result.xyxy.shape == (xy_shape[0], 4)
+        assert np.shape(result.data["keypoints_xy"]) == xy_shape
+
+    def test_frame_without_objects_merges(self) -> None:
+        """An empty conversion does not block merging with a populated one."""
+        empty = sv.KeyPoints(xy=np.zeros((0, 3, 2), np.float32))
+        full = sv.KeyPoints(
+            xy=np.ones((1, 3, 2), np.float32),
+            class_id=np.array([0]),
+            detection_confidence=np.array([0.5], np.float32),
+        )
+        frames = [sv.Detections.from_key_points(item) for item in (empty, full)]
+
+        result = sv.Detections.merge(frames)
+
+        assert frames[0].is_empty()
+        assert len(result) == 1
+
+    def test_padding_survives_select_merge_and_nms(self) -> None:
+        """Generic detection operations keep the packed rows together."""
+        weak = sv.KeyPoints(
+            xy=np.array([[[10, 20], [30, 40], [0, 0]]], np.float32),
+            detection_confidence=np.array([0.2], np.float32),
+        )
+        strong = sv.KeyPoints(
+            xy=np.array([[[11, 20], [0, 0], [30, 40]]], np.float32),
+            detection_confidence=np.array([0.9], np.float32),
+        )
+        frames = [sv.Detections.from_key_points(item) for item in (weak, strong)]
+
+        merged = sv.Detections.merge(frames)
+        result = merged.select([1, 0]).with_nms(class_agnostic=True)
+
+        np.testing.assert_array_equal(
+            result.data["keypoints_xy"], [[[11, 20], [30, 40], [0, 0]]]
+        )
+        np.testing.assert_array_equal(
+            result.data["keypoints_class_name"], [["0", "2", ""]]
+        )
+        np.testing.assert_array_equal(result.data["keypoints_class_id"], [[0, 2, 0]])
+        np.testing.assert_array_equal(result.data["keypoints_confidence"], [[1, 1, 0]])

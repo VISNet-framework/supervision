@@ -10,7 +10,7 @@ date_modified: 2026-04-22
 
 # Detect Small Objects
 
-This guide shows how to detect small objects with [RF-DETR](https://github.com/roboflow/rf-detr), [Inference](https://github.com/roboflow/inference), [Ultralytics](https://github.com/ultralytics/ultralytics) or [Transformers](https://github.com/huggingface/transformers) using [`InferenceSlicer`](https://supervision.roboflow.com/latest/detection/tools/inference_slicer/#supervision.detection.tools.inference_slicer.InferenceSlicer).
+This guide shows how to detect small objects with [RF-DETR](https://github.com/roboflow/rf-detr), [Inference](https://github.com/roboflow/inference), [Ultralytics](https://github.com/ultralytics/ultralytics) or [Transformers](https://github.com/huggingface/transformers) using [`InferenceSlicer`](https://supervision.roboflow.com/latest/detection/tools/inference_slicer/#supervision.detection.inference.inference_slicer.InferenceSlicer).
 
 <video controls>
     <source src="https://media.roboflow.com/supervision_detect_small_objects_example.mp4" type="video/mp4">
@@ -113,8 +113,8 @@ Running a standard detection model on the full image establishes a baseline for 
     with torch.no_grad():
         outputs = model(**inputs)
 
-    width, height = image_slice.size
-    target_size = torch.tensor([[width, height]])
+    width, height = image.size
+    target_size = torch.tensor([[height, width]])
     results = processor.post_process_object_detection(
         outputs=outputs, target_sizes=target_size
     )[0]
@@ -159,24 +159,7 @@ Modifying the input resolution of images before detection can enhance small obje
 
 === "Inference"
 
-    ```{ .py hl_lines="5" }
-    import cv2
-    import supervision as sv
-    from inference import get_model
-
-    model = get_model(model_id="yolov8x-1280")
-    image = cv2.imread("<SOURCE_IMAGE_PATH>")
-    results = model.infer(image)[0]
-    detections = sv.Detections.from_inference(results)
-
-    box_annotator = sv.BoxAnnotator()
-    label_annotator = sv.LabelAnnotator()
-
-    annotated_image = box_annotator.annotate(
-        scene=image, detections=detections)
-    annotated_image = label_annotator.annotate(
-        scene=annotated_image, detections=detections)
-    ```
+    For higher-resolution RF-DETR inference, use the RF-DETR tab above, which explicitly sets `resolution=1280`. The baseline `get_model(model_id="rfdetr-medium")` example does not increase the input resolution.
 
 === "Ultralytics"
 
@@ -203,7 +186,7 @@ Modifying the input resolution of images before detection can enhance small obje
 
 ## Inference Slicer
 
-[`InferenceSlicer`](https://supervision.roboflow.com/latest/detection/tools/inference_slicer/#supervision.detection.tools.inference_slicer.InferenceSlicer) processes high-resolution images by dividing them into smaller segments, detecting objects within each, and aggregating the results.
+[`InferenceSlicer`](https://supervision.roboflow.com/latest/detection/tools/inference_slicer/#supervision.detection.inference.inference_slicer.InferenceSlicer) processes high-resolution images by dividing them into smaller segments, detecting objects within each, and aggregating the results.
 
 <video controls>
     <source src="https://media.roboflow.com/supervision_detect_small_objects_example_2.mp4" type="video/mp4">
@@ -313,7 +296,7 @@ Modifying the input resolution of images before detection can enhance small obje
             outputs = model(**inputs)
 
         width, height = image_slice.size
-        target_size = torch.tensor([[width, height]])
+        target_size = torch.tensor([[height, width]])
         results = processor.post_process_object_detection(
             outputs=outputs, target_sizes=target_size)[0]
         return sv.Detections.from_transformers(results)
@@ -340,7 +323,37 @@ Modifying the input resolution of images before detection can enhance small obje
 
 ## Small Object Segmentation
 
-[`InferenceSlicer`](https://supervision.roboflow.com/latest/detection/tools/inference_slicer/#supervision.detection.tools.inference_slicer.InferenceSlicer) can perform segmentation tasks too.
+[`InferenceSlicer`](https://supervision.roboflow.com/latest/detection/tools/inference_slicer/#supervision.detection.inference.inference_slicer.InferenceSlicer) can perform segmentation tasks too.
+
+!!! tip "Use compact masks on large images"
+
+    By default, every mask is a full-image `(H, W)` array, so memory grows with the image size times the number of objects, and large images with many objects can run out of memory. Pass `compact_masks=True` to keep masks in run-length-encoded form through merging and annotation. See [Use Compact Masks](use_compact_masks.md) for details and benchmarks.
+
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6 12" }
+    import cv2
+    import numpy as np
+    import supervision as sv
+    from rfdetr.detr import RFDETRSegMedium
+
+    model = RFDETRSegMedium()
+    image = cv2.imread("<SOURCE_IMAGE_PATH>")
+
+    def callback(image_slice: np.ndarray) -> sv.Detections:
+        return model.predict(image_slice[:, :, ::-1])
+
+    slicer = sv.InferenceSlicer(callback=callback, compact_masks=True)
+    detections = slicer(image)
+
+    mask_annotator = sv.MaskAnnotator()
+    label_annotator = sv.LabelAnnotator()
+
+    annotated_image = mask_annotator.annotate(
+        scene=image, detections=detections)
+    annotated_image = label_annotator.annotate(
+        scene=annotated_image, detections=detections)
+    ```
 
 === "RF-DETR"
 
@@ -370,7 +383,7 @@ Modifying the input resolution of images before detection can enhance small obje
 
 === "Inference"
 
-    ```{ .py hl_lines="6 16 19-20" }
+    ```{ .py hl_lines="6 13 16 19-20" }
     import cv2
     import numpy as np
     import supervision as sv
@@ -383,7 +396,7 @@ Modifying the input resolution of images before detection can enhance small obje
         results = model.infer(image_slice)[0]
         return sv.Detections.from_inference(results)
 
-    slicer = sv.InferenceSlicer(callback = callback)
+    slicer = sv.InferenceSlicer(callback=callback, compact_masks=True)
     detections = slicer(image)
 
     mask_annotator = sv.MaskAnnotator()
@@ -397,7 +410,7 @@ Modifying the input resolution of images before detection can enhance small obje
 
 === "Ultralytics"
 
-    ```{ .py hl_lines="6 16 19-20" }
+    ```{ .py hl_lines="6 13 16 19-20" }
     import cv2
     import numpy as np
     import supervision as sv
@@ -410,7 +423,7 @@ Modifying the input resolution of images before detection can enhance small obje
         result = model(image_slice)[0]
         return sv.Detections.from_ultralytics(result)
 
-    slicer = sv.InferenceSlicer(callback = callback)
+    slicer = sv.InferenceSlicer(callback=callback, compact_masks=True)
     detections = slicer(image)
 
     mask_annotator = sv.MaskAnnotator()
@@ -436,7 +449,11 @@ Use `sv.InferenceSlicer` to split a high-resolution image into overlapping tiles
 
 ### Can I use InferenceSlicer with any detection model?
 
-Yes. Wrap any model or converter path that can produce `sv.Detections` in a callback, pass that callback to `sv.InferenceSlicer(callback=...)`, and then call the slicer with your image.
+Wrap your model in a callback that accepts a tile and returns `sv.Detections`. Pass it to `sv.InferenceSlicer(callback=...)` and call the slicer with your image. Pillow inputs still produce Pillow tiles, but this behavior is deprecated in `0.34.0`. From `0.37.0`, callbacks will receive NumPy tiles instead (BGR for color images, two-dimensional for grayscale). To use NumPy tiles now, call `slicer(sv.pillow_to_cv2(image))`.
+
+Non-maximum suppression (the default) and non-maximum merging require a confidence score for every detection. If your model returns boxes without scores, omit scores for every non-empty tile and use `sv.InferenceSlicer(callback=callback, overlap_filter=sv.OverlapFilter.KEEP_ALL)`. This keeps all detections, including duplicates from overlapping tiles. Mixing scored and unscored non-empty tiles raises a `ValueError` even with `KEEP_ALL`. Empty tiles do not need scores.
+
+For native oriented-box results, every tile, including empty ones, must report the same `class_heading` map, so use one model for all tiles.
 
 ## Author
 

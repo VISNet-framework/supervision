@@ -10,7 +10,7 @@ date_modified: 2026-04-22
 
 # Save Detections
 
-Supervision enables an easy way to save detections in .CSV and .JSON files for offline processing. This guide demonstrates how to perform video inference using [RF-DETR](https://github.com/roboflow/rf-detr), [Inference](https://github.com/roboflow/inference), [Ultralytics](https://github.com/ultralytics/ultralytics) or [Transformers](https://github.com/huggingface/transformers) and save their results with [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.detection.tools.csv_sink.CSVSink) and [`sv.JSONSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.detection.tools.json_sink.JSONSink).
+Supervision enables an easy way to save detections in .CSV and .JSON files for offline processing. This guide demonstrates how to perform video inference using [RF-DETR](https://github.com/roboflow/rf-detr), [Inference](https://github.com/roboflow/inference), [Ultralytics](https://github.com/ultralytics/ultralytics) or [Transformers](https://github.com/huggingface/transformers) and save their results with [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.csv_sink.CSVSink) and [`sv.JSONSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.json_sink.JSONSink).
 
 ## Run Detection
 
@@ -41,7 +41,7 @@ To generate predictions for saving, initialize your model and iterate over video
     frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
 
     for frame in frames_generator:
-        results = model.infer(image)[0]
+        results = model.infer(frame)[0]
         detections = sv.Detections.from_inference(results)
     ```
 
@@ -82,12 +82,30 @@ To generate predictions for saving, initialize your model and iterate over video
         results = processor.post_process_object_detection(
             outputs=outputs, target_sizes=target_size
         )[0]
-        detections = sv.Detections.from_transformers(results)
+        detections = sv.Detections.from_transformers(
+            results, id2label=model.config.id2label
+        )
     ```
 
 ## Save Detections as CSV
 
-To save detections to a `.CSV` file, open our [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.detection.tools.csv_sink.CSVSink) and then pass the [`sv.Detections`](https://supervision.roboflow.com/latest/detection/core/#supervision.detection.core.Detections) object resulting from the inference to it. Its fields are parsed and saved on disk.
+To save detections to a `.CSV` file, open our [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.csv_sink.CSVSink) and then pass the [`sv.Detections`](https://supervision.roboflow.com/latest/detection/core/#supervision.detection.core.Detections) object resulting from the inference to it. Its fields are parsed and saved on disk.
+
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6 10" }
+    import supervision as sv
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium()
+    frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
+
+    with sv.CSVSink("<TARGET_CSV_PATH>") as sink:
+        for frame in frames_generator:
+
+            detections = model.predict(frame[:, :, ::-1])
+            sink.append(detections, {})
+    ```
 
 === "RF-DETR"
 
@@ -117,7 +135,7 @@ To save detections to a `.CSV` file, open our [`sv.CSVSink`](https://supervision
     with sv.CSVSink("<TARGET_CSV_PATH>") as sink:
         for frame in frames_generator:
 
-            results = model.infer(image)[0]
+            results = model.infer(frame)[0]
             detections = sv.Detections.from_inference(results)
             sink.append(detections, {})
     ```
@@ -163,7 +181,7 @@ To save detections to a `.CSV` file, open our [`sv.CSVSink`](https://supervision
             target_size = torch.tensor([[height, width]])
             results = processor.post_process_object_detection(
                 outputs=outputs, target_sizes=target_size)[0]
-            detections = sv.Detections.from_transformers(results)
+            detections = sv.Detections.from_transformers(results, id2label=model.config.id2label)
             sink.append(detections, {})
     ```
 
@@ -175,7 +193,25 @@ To save detections to a `.CSV` file, open our [`sv.CSVSink`](https://supervision
 
 ## Custom Fields
 
-Besides regular fields in [`sv.Detections`](https://supervision.roboflow.com/latest/detection/core/#supervision.detection.core.Detections), [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.detection.tools.csv_sink.CSVSink) also allows you to add custom information to each row, which can be passed via the `custom_data` dictionary. Let's utilize this feature to save information about the frame index from which the detections originate.
+Besides regular fields in [`sv.Detections`](https://supervision.roboflow.com/latest/detection/core/#supervision.detection.core.Detections), [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.csv_sink.CSVSink) also allows you to add custom information to each row, which can be passed via the `custom_data` dictionary. Let's utilize this feature to save information about the frame index from which the detections originate.
+
+The CSV columns are fixed by the first appended batch that contains detections. A `custom_data` or `detections.data` field that first appears in a later batch is not written, and the sink logs a warning; a column that a later batch lacks is left empty. Pass the same fields on every `append` call.
+
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6 10" }
+    import supervision as sv
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium()
+    frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
+
+    with sv.CSVSink("<TARGET_CSV_PATH>") as sink:
+        for frame_index, frame in enumerate(frames_generator):
+
+            detections = model.predict(frame[:, :, ::-1])
+            sink.append(detections, {"frame_index": frame_index})
+    ```
 
 === "RF-DETR"
 
@@ -205,7 +241,7 @@ Besides regular fields in [`sv.Detections`](https://supervision.roboflow.com/lat
     with sv.CSVSink("<TARGET_CSV_PATH>") as sink:
         for frame_index, frame in enumerate(frames_generator):
 
-            results = model.infer(image)[0]
+            results = model.infer(frame)[0]
             detections = sv.Detections.from_inference(results)
             sink.append(detections, {"frame_index": frame_index})
     ```
@@ -251,7 +287,7 @@ Besides regular fields in [`sv.Detections`](https://supervision.roboflow.com/lat
             target_size = torch.tensor([[height, width]])
             results = processor.post_process_object_detection(
                 outputs=outputs, target_sizes=target_size)[0]
-            detections = sv.Detections.from_transformers(results)
+            detections = sv.Detections.from_transformers(results, id2label=model.config.id2label)
             sink.append(detections, {"frame_index": frame_index})
     ```
 
@@ -263,7 +299,23 @@ Besides regular fields in [`sv.Detections`](https://supervision.roboflow.com/lat
 
 ## Save Detections as JSON
 
-If you prefer to save the result in a `.JSON` file instead of a `.CSV` file, all you need to do is replace [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.detection.tools.csv_sink.CSVSink) with [`sv.JSONSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.detection.tools.json_sink.JSONSink).
+If you prefer to save the result in a `.JSON` file instead of a `.CSV` file, all you need to do is replace [`sv.CSVSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.csv_sink.CSVSink) with [`sv.JSONSink`](https://supervision.roboflow.com/latest/detection/tools/save_detections/#supervision.io.json_sink.JSONSink).
+
+=== "RF-DETR"
+
+    ```{ .py hl_lines="6" }
+    import supervision as sv
+    from rfdetr import RFDETRMedium
+
+    model = RFDETRMedium()
+    frames_generator = sv.get_video_frames_generator("<SOURCE_VIDEO_PATH>")
+
+    with sv.JSONSink("<TARGET_JSON_PATH>") as sink:
+        for frame_index, frame in enumerate(frames_generator):
+
+            detections = model.predict(frame[:, :, ::-1])
+            sink.append(detections, {"frame_index": frame_index})
+    ```
 
 === "RF-DETR"
 
@@ -293,7 +345,7 @@ If you prefer to save the result in a `.JSON` file instead of a `.CSV` file, all
     with sv.JSONSink("<TARGET_JSON_PATH>") as sink:
         for frame_index, frame in enumerate(frames_generator):
 
-            results = model.infer(image)[0]
+            results = model.infer(frame)[0]
             detections = sv.Detections.from_inference(results)
             sink.append(detections, {"frame_index": frame_index})
     ```
@@ -339,7 +391,7 @@ If you prefer to save the result in a `.JSON` file instead of a `.CSV` file, all
             target_size = torch.tensor([[height, width]])
             results = processor.post_process_object_detection(
                 outputs=outputs, target_sizes=target_size)[0]
-            detections = sv.Detections.from_transformers(results)
+            detections = sv.Detections.from_transformers(results, id2label=model.config.id2label)
             sink.append(detections, {"frame_index": frame_index})
     ```
 
@@ -347,15 +399,15 @@ If you prefer to save the result in a `.JSON` file instead of a `.CSV` file, all
 
 ### How do I save detections to CSV with supervision?
 
-Open `sv.CSVSink("output.csv")` as a context manager and call `sink.append(detections)` for each frame. The CSV includes box coordinates, confidence, class ID, tracker ID, and any fields stored in `detections.data`.
+Open `sv.CSVSink("output.csv")` as a context manager and call `sink.append(detections)` for each frame. The CSV includes box coordinates, confidence, class ID, tracker ID, and any fields stored in `detections.data`. The first batch that contains detections fixes the columns, so fields added by later batches are not written. A field in `detections.data` named like a built-in column, such as `confidence` or `x_min`, raises `ValueError`; rename it first.
 
 ### Can I save detections to JSON instead?
 
-Yes. Open `sv.JSONSink("output.json")` as a context manager and call `sink.append(detections)` for each frame. The file is written as a JSON array when the context exits.
+Yes. Open `sv.JSONSink("output.json")` as a context manager and call `sink.append(detections)` for each frame. The file is written as a JSON array when the context exits. As with CSV, a field in `detections.data` named like a built-in field, such as `confidence` or `x_min`, raises `ValueError`.
 
 ### Can I add custom fields to the saved output?
 
-Yes. Pass a dict as the second argument: `sink.append(detections, {"frame_index": 5})` — the keys become extra columns in the CSV or extra fields in the JSON.
+Yes. Pass a dict as the second argument: `sink.append(detections, {"frame_index": 5})` — the keys become extra columns in the CSV or extra fields in the JSON. In the CSV, only keys present in the first batch that contains detections get a column. Both sinks raise `ValueError` for a key named like a built-in field: `x_min`, `y_min`, `x_max`, `y_max`, `class_id`, `confidence` or `tracker_id`.
 
 ### Can I save only specific classes or confidence levels?
 

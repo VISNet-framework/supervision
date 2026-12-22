@@ -7,6 +7,12 @@ description: API reference for supervision's annotator classes — draw bounding
 
 Annotators accept detections and apply box or mask visualizations to the detections. Annotators have many available styles.
 
+!!! note "Pillow scenes"
+
+    Annotators also accept a `PIL.Image.Image` as `scene`. They update it in place and change only the pixels they draw, so transparency and 16-bit depth of untouched pixels stay intact. For annotators that draw through NumPy, palette images (modes `P` and `PA`) use opaque slots unused by untouched pixels to add drawn colors to RGB palettes; RGBA palettes and colors without a free slot use the nearest opaque entry. A palette that is full and has no opaque entry raises `ValueError` on this drawing path.
+
+    `RichLabelAnnotator` draws on a color copy of a palette image and writes back only the painted pixels as palette indices. RGB and RGBA palettes can add opaque colors in undefined slots, then reuse entries that no untouched pixel uses. The background and transparency indices are reserved. The most frequent drawn colors get the available slots, and other colors use the nearest opaque entry.
+
 === "Outlines"
 
     === "Box"
@@ -183,9 +189,12 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 
         ```python
         import supervision as sv
+        from rfdetr.detr import RFDETRSegSmall
 
         image = ...
-        detections = sv.Detections(...)
+        model = RFDETRSegSmall()
+        # RF-DETR segmentation models return masks in `detections.mask`.
+        detections = model.predict(image[:, :, ::-1])
 
         mask_annotator = sv.MaskAnnotator()
         annotated_frame = mask_annotator.annotate(
@@ -196,7 +205,7 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 
         !!! note
 
-            `MaskAnnotator` expects `detections.mask` to contain instance segmentation masks aligned to the image passed to `annotate`. For dense masks, provide a boolean array of shape `(N, H, W)` where `(H, W)` matches the image height and width (it also accepts `sv.CompactMask`). If your model returns framework-specific results, convert them to `sv.Detections` first, for example with `sv.Detections.from_ultralytics(...)` or `sv.Detections.from_inference(...)`.
+            `MaskAnnotator` expects `detections.mask` to contain instance segmentation masks aligned to the image passed to `annotate`. For dense masks, provide a boolean array of shape `(N, H, W)` where `(H, W)` matches the image height and width (it also accepts `sv.CompactMask`). If your model returns framework-specific results, convert them to `sv.Detections` first. RF-DETR's `predict()` already returns `sv.Detections`; for other models use `sv.Detections.from_inference(...)` or `sv.Detections.from_ultralytics(...)`.
 
         <div class="result" markdown>
 
@@ -380,11 +389,16 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 
 === "Tracking & Aggregation"
 
+    !!! warning "Removed tracker wrapper"
+
+        `sv.ByteTrack` was removed as of `supervision-0.31.0`. Use `ByteTrackTracker` from the external `trackers` package (`pip install trackers`) instead — its update method is `update()`, not `update_with_detections()`.
+
     === "Trace"
 
         ```python
         import supervision as sv
         from rfdetr import RFDETRMedium
+        from trackers import ByteTrackTracker
 
         model = RFDETRMedium()
 
@@ -392,12 +406,15 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 
         video_info = sv.VideoInfo.from_video_path(video_path="...")
         frames_generator = sv.get_video_frames_generator(source_path="...")
-        tracker = sv.ByteTrack()
+        tracker = ByteTrackTracker(
+            track_activation_threshold=0.25, minimum_consecutive_frames=1
+        )
 
         with sv.VideoSink(target_path="...", video_info=video_info) as sink:
             for frame in frames_generator:
                 detections = model.predict(frame[:, :, ::-1])
-                detections = tracker.update_with_detections(detections)
+                detections = tracker.update(detections)
+                detections = detections[detections.tracker_id != -1]
                 annotated_frame = trace_annotator.annotate(
                     scene=frame.copy(),
                     detections=detections,
@@ -531,6 +548,101 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 
         </div>
 
+## Annotating negative space
+
+To act on everything *outside* your detections, annotate their complement. [`Detections.complement`](core.md#supervision.detection.core.Detections.complement) returns a single detection whose mask is every pixel the others do not cover, so you can pass it to [`MaskAnnotator`](#supervision.annotators.core.MaskAnnotator) like any other detection.
+
+<!--phmdoctest-share-names-->
+
+```python
+import numpy as np
+import supervision as sv
+
+image = np.full((480, 640, 3), 128, dtype=np.uint8)
+detections = sv.Detections(
+    xyxy=np.array([[100, 100, 300, 300]]),
+    class_id=np.array([0]),
+)
+height, width = image.shape[:2]
+outside = detections.complement(resolution_wh=(width, height))
+```
+
+Dim the background:
+
+```python
+dimmed = sv.MaskAnnotator(color=sv.Color.BLACK, opacity=0.6).annotate(
+    scene=image.copy(),
+    detections=outside,
+)
+```
+
+Tint the background red:
+
+```python
+tinted = sv.MaskAnnotator(color=sv.Color.RED, opacity=0.3).annotate(
+    scene=image.copy(),
+    detections=outside,
+)
+```
+
+Dim the background and outline the objects. The complement goes to the mask annotator, and the original detections go to the box annotator:
+
+```python
+annotated = sv.MaskAnnotator(color=sv.Color.BLACK, opacity=0.6).annotate(
+    scene=image.copy(),
+    detections=outside,
+)
+annotated = sv.BoxAnnotator().annotate(scene=annotated, detections=detections)
+```
+
+Blur or pixelate the background. [`BlurAnnotator`](#supervision.annotators.core.BlurAnnotator) and [`PixelateAnnotator`](#supervision.annotators.core.PixelateAnnotator) work on boxes by default, so pass `use_mask=True` to make them follow the mask, and set the size, which cannot be derived from a mask. These calls use a striped image, because a flat one would not change:
+
+```python
+striped = image.copy()
+striped[::2] = 255
+blurred = sv.BlurAnnotator(kernel_size=31, use_mask=True).annotate(
+    scene=striped.copy(),
+    detections=outside,
+)
+pixelated = sv.PixelateAnnotator(pixel_size=24, use_mask=True).annotate(
+    scene=striped.copy(),
+    detections=outside,
+)
+```
+
+On video, build the complement again for every frame:
+
+<!--phmdoctest-skip-->
+
+```python
+import supervision as sv
+from ultralytics import YOLO
+
+model = YOLO("yolov8n-seg.pt")
+video_info = sv.VideoInfo.from_video_path("video.mp4")
+mask_annotator = sv.MaskAnnotator(color=sv.Color.BLACK, opacity=0.6)
+
+with sv.VideoSink("output.mp4", video_info) as sink:
+    for frame in sv.get_video_frames_generator("video.mp4"):
+        detections = sv.Detections.from_ultralytics(model(frame)[0])
+        outside = detections.complement(resolution_wh=video_info.resolution_wh)
+        sink.write_frame(mask_annotator.annotate(frame.copy(), outside))
+```
+
+!!! note
+
+    The complement is meant for annotators that fill a region. Give it a single `sv.Color`: it holds one detection, of class `0`. Box and label annotators would draw around the whole frame.
+
+    [`BackgroundOverlayAnnotator`](#supervision.annotators.core.BackgroundOverlayAnnotator) dims or tints the background in one call. Use the complement when you want another mask-based annotator there.
+
+!!! note
+
+    With `use_mask=True`, every blurred or pixelated pixel is the mean of the masked pixels around it, so nothing from outside the mask leaks in and pixels outside the mask are not changed. It needs a mask: detections without one are still processed by box. Pass the size too, because the box-based default would smear a full-frame complement. It costs more than the box path, because it works in floating point: on a 1920x1080 frame with 20 masks it took about 25 ms against about 1 ms for the box path, and about 35-40 ms on the complement, on one machine.
+
+!!! warning
+
+    Do not rely on `use_mask=True` to anonymize faces or plates. A mask that misses a few pixels leaves them sharp, so blur or pixelate the bounding box instead.
+
 <div class="md-typeset">
     <h2>Try Supervision Annotators on your own image</h2>
     Visualize annotators on images with COCO classes such as people, vehicles, animals, household items.
@@ -617,6 +729,12 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 :::supervision.annotators.core.MaskAnnotator
 
 <div class="md-typeset">
+    <h2><a href="#supervision.annotators.label_map.LabelMapAnnotator">LabelMapAnnotator</a></h2>
+</div>
+
+:::supervision.annotators.label_map.LabelMapAnnotator
+
+<div class="md-typeset">
     <h2><a href="#supervision.annotators.core.PolygonAnnotator">PolygonAnnotator</a></h2>
 </div>
 
@@ -677,7 +795,7 @@ Annotators accept detections and apply box or mask visualizations to the detecti
 :::supervision.annotators.core.ComparisonAnnotator
 
 <div class="md-typeset">
-    <h2><a href="#supervision.annotators.core.ColorLookup">ColorLookup</a></h2>
+    <h2><a href="#supervision.annotators.utils.ColorLookup">ColorLookup</a></h2>
 </div>
 
 :::supervision.annotators.utils.ColorLookup

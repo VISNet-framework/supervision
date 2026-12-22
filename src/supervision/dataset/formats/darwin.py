@@ -6,7 +6,6 @@ from multiprocessing.pool import ThreadPool
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import cv2
 import numpy as np
 import tqdm
 
@@ -17,11 +16,11 @@ from supervision.dataset.utils import (
     approximate_mask_with_polygons,
 )
 from supervision.detection.core import Detections
-from supervision.utils.file import (
+from supervision.io.file import (
     find_valid_images_and_annotations,
     save_json_file,
 )
-from supervision.utils.image import load_image_shape_quick
+from supervision.dataset.utils import _image_file_resolution_wh
 
 if TYPE_CHECKING:
     pass
@@ -154,7 +153,8 @@ def save_darwin_annotation(
     approximation_percentage: float = 0.75,
 ):
     image_path = dataset.image_paths[index]
-    image_shape = load_image_shape_quick(image_path)
+    width, height = _image_file_resolution_wh(str(image_path))
+    # image_shape = load_image_shape_quick(image_path)
     annotation = dataset.annotations[image_path]
     image_filename = Path(image_path).name
     darwin_annotation_name = Path(image_path).stem + ".json"
@@ -163,7 +163,7 @@ def save_darwin_annotation(
     )
     annotation_dict = detections_to_darwin_dict(
         detections=annotation,
-        image_shape=image_shape,
+        image_shape=(height, width),
         image_filename=Path(image_filename),
         darwin_dataset_name=darwin_dataset_name,
         classes=classes,
@@ -389,6 +389,8 @@ def _detection_xyxyxyxy_to_darwin_ellipse(xyxyxyxy):
         raise ValueError("xyxyxyxy must be a list of 4 [x, y] points.")
 
     # Use OpenCV to fit a rotated rectangle, then extract ellipse parameters
+    import cv2
+
     (cx, cy), (w, h), angle_deg = cv2.minAreaRect(pts)
 
     # OpenCV angle is in degrees, and refers to the rectangle's orientation

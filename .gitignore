@@ -55,6 +55,7 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 .ruff_cache/
+doc-tests/
 
 # Translations
 *.mo
@@ -155,8 +156,10 @@ Desktop.ini
 .Trash-*
 
 # local data
-data/
+examples/*/data/
 examples/*/outputs/
+examples/*/*.pt
+examples/compact_mask/results_*
 !src/supervision/_cv2/data/
 !src/supervision/_cv2/data/*
 *.mp4
@@ -174,6 +177,7 @@ examples/*/outputs/
 .claude/logs/
 .claude/state/
 .claude/worktrees/
+.opencode-rig/
 .developments/
 .plans/
 .notes/
@@ -188,4 +192,5 @@ tasks/
 
 output/
 notebooks/
+!docs/notebooks/
 releases/

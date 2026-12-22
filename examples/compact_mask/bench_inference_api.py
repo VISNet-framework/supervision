@@ -3,8 +3,12 @@
 Run with:
     uv run python examples/compact_mask/bench_inference_api.py
 
-The benchmark downloads supervision assets, runs one segmentation inference per
-source image, then times dense vs compact parsing of that fixed inference result.
+``--asset`` runs one supervision image or video asset instead of all of them. For
+example, ``uv run python examples/compact_mask/bench_inference_api.py --asset soccer``.
+
+No GPU is required, but the benchmark downloads supervision assets, runs one
+segmentation inference per source image, then times dense vs compact parsing of that
+fixed inference result.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gc
 import os
+import shutil
 import statistics
 import time
 import tracemalloc
@@ -29,9 +34,14 @@ from rich.table import Table
 import supervision as sv
 from supervision.assets import ImageAssets, VideoAssets, download_assets
 from supervision.config import CLASS_NAME_DATA_FIELD
-from supervision.detection.compact_mask import CompactMask
+from supervision.detection.shapes.compact_mask import CompactMask
 
-console = Console(width=120, force_terminal=True)
+# Width of the results table; source rules and the table share it so they line up.
+REPORT_WIDTH = 111
+console = Console(
+    width=min(REPORT_WIDTH, shutil.get_terminal_size((REPORT_WIDTH, 24)).columns),
+    force_terminal=True,
+)
 
 # Default segmentation model; use an rfdetr-seg-* id so masks are returned.
 MODEL_ID = "rfdetr-seg-large"
@@ -128,11 +138,9 @@ def count_rle_predictions(result: dict[str, Any]) -> int:
 def synthetic_dense_small_result() -> tuple[np.ndarray, str, dict[str, Any]]:
     """Return a small dense-mask adversarial payload where compact parsing is slower.
 
-    Uses a 64x64 image with 4 fully-filled masks. At this scale the dense
-    ``(N, H, W)`` allocation cost is negligible; Python RLE arithmetic dominates,
-    making compact ingestion slower than the dense NumPy path. Included as a
-    clearly labeled adversarial row in the default benchmark run to show that
-    the ``speedup`` column reflects allocation savings, not decode speed.
+    Uses a 64x64 image with 4 fully-filled masks. Compact parsing crops the COCO runs to
+    each box without decoding a dense mask. The row shows how allocation savings affect
+    the ``speedup`` column.
     """
     height, width = 64, 64
     image = np.zeros((height, width, 3), dtype=np.uint8)
@@ -395,6 +403,7 @@ def print_summary(results: list[ApiBenchmarkResult], reps: int, warmup: int) -> 
         box=box.ROUNDED,
         show_lines=False,
         header_style="bold cyan",
+        width=console.width,
     )
     table.add_column("src", style="bold", no_wrap=True)
     table.add_column("res", no_wrap=True)
@@ -429,8 +438,8 @@ def print_summary(results: list[ApiBenchmarkResult], reps: int, warmup: int) -> 
                 "peak MB and mask MB are dense/compact",
                 "speedup = dense / compact parse time; gains are allocation-driven"
                 " (avoiding the dense (N,H,W) bool-stack), not faster RLE decode",
-                "compact RLE arithmetic is typically slower than the dense NumPy path"
-                " — synthetic-dense-64 shows this adversarial regime (speedup < 1x)",
+                "compact parsing can be slower than the dense NumPy path"
+                " — synthetic-dense-64 shows this regime (speedup < 1x)",
                 "OK means compact.to_dense() exactly matches dense masks",
             ]
         )

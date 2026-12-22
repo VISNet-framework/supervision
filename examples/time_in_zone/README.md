@@ -1,4 +1,4 @@
-# time in zone
+# Time in zone
 
 [![YouTube](https://badges.aleen42.com/src/youtube.svg)](https://www.youtube.com/watch?v=hAWpsIuem10)
 
@@ -24,10 +24,10 @@ https://github.com/roboflow/supervision/assets/26109316/d051cc8a-dd15-41d4-aa36-
   source .venv/bin/activate
   ```
 
-- install required dependencies
+- install the required dependencies, including Supervision 0.32.0 or later for `sv.PolygonZone.time_in_zone`
 
   ```bash
-  uv pip install -r requirements.txt
+  uv pip install -r requirements.txt "supervision>=0.32.0"
   ```
 
 The three RTSP `*_stream_example.py` scripts display frames from an `InferencePipeline` callback running on a worker thread, so they use OpenCV HighGUI instead of `sv.ImageWindow`. Install `opencv-python` and keep only one OpenCV wheel installed to run those scripts. The file and naive-stream examples use `sv.ImageWindow`, which works regardless of which OpenCV wheel (or none) is installed.
@@ -176,12 +176,12 @@ Script to run object detection on a video file using the RF-DETR model.
 
 - `--zone_configuration_path`: Path to the zone configuration JSON file.
 - `--source_video_path`: Path to the source video file.
-- `--model_size`: Size of RF-DETR model ('nano', 'small', 'medium', 'base' or 'large'). Default is 'medium'.
+- `--model_size`: Size of RF-DETR model ('nano', 'small', 'medium', 'base' or 'large'). Default is 'small'.
 - `--device`: Computation device ('cpu', 'mps' or 'cuda'). Default is 'cpu'.
 - `--classes`: List of class IDs to track. If empty, all classes are tracked.
 - `--confidence_threshold`: Confidence level for detections (`0` to `1`). Default is `0.3`.
 - `--iou_threshold`: IOU threshold for non-max suppression. Default is `0.7`.
-- `--resolution`: Resolution for the model input. Default is `640`.
+- `--resolution`: Required. Resolution for the model input, rounded to the nearest multiple the model accepts. It has no default.
 
 ```bash
 python rfdetr_file_example.py \
@@ -213,12 +213,12 @@ Script to run object detection on an RTSP stream using the RF-DETR model.
 
 - `--zone_configuration_path`: Path to the zone-configuration JSON file defining the polygons.
 - `--rtsp_url`: Complete RTSP URL of the live video stream.
-- `--model_size`: RF-DETR backbone size to load — choose from 'nano', 'small', 'medium', 'base', or 'large' (default 'medium').
+- `--model_size`: RF-DETR backbone size to load — choose from 'nano', 'small', 'medium', 'base', or 'large' (default 'small').
 - `--device`: Compute device to run the model on ('cpu', 'mps', or 'cuda'; default 'cpu').
 - `--classes`: Space-separated list of class IDs to track. Leave empty to track all classes.
 - `--confidence_threshold`: Minimum confidence score for a detection to be kept, range 0-1 (default 0.3).
 - `--iou_threshold`: IOU threshold applied during non-max suppression (default 0.7).
-- `--resolution`: Shortest-side input resolution supplied to the model. The script will round it to the nearest valid multiple (default 640).
+- `--resolution`: Required. Shortest-side input resolution supplied to the model. The script will round it to the nearest valid multiple. It has no default.
 
 ```bash
 python rfdetr_stream_example.py \
@@ -255,6 +255,7 @@ Script to run object detection on a video file using the Ultralytics YOLOv8 mode
 - `--classes`: List of class IDs to track. If empty, all classes are tracked.
 - `--confidence_threshold`: Confidence level for detections (`0` to `1`). Default is `0.3`.
 - `--iou_threshold`: IOU threshold for non-max suppression. Default is `0.7`.
+- `--output_video_path`: Optional path to save the annotated video. If not provided, the video is only displayed. Must differ from `--source_video_path`.
 
 ```bash
 python ultralytics_file_example.py \
@@ -264,7 +265,8 @@ python ultralytics_file_example.py \
     --device "cpu" \
     --classes "[0]" \
     --confidence_threshold 0.3 \
-    --iou_threshold 0.7
+    --iou_threshold 0.7 \
+    --output_video_path "data/checkout/output.mp4"
 ```
 
 ```bash

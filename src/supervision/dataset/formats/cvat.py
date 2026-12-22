@@ -6,10 +6,12 @@ import numpy as np
 import tqdm
 from natsort import natsorted
 
-from supervision.detection.compact_mask import CompactMask
+from supervision.detection.shapes.compact_mask import (
+    CompactMask,
+)
 from supervision.detection.core import Detections
-from supervision.detection.utils.converters import mask_to_xyxy, polygons_to_mask
-from supervision.utils.image import load_image_shape_quick
+from supervision.detection.shapes.converters import mask_to_xyxy, polygon_to_mask
+from supervision.dataset.utils import _image_file_resolution_wh
 
 
 def load_cvat_video_annotations(
@@ -36,7 +38,8 @@ def load_cvat_video_annotations(
 
     images_directory_path = Path(images_directory_path).resolve()
     image_paths = natsorted(str(path) for path in images_directory_path.glob("*"))
-    height, width, _ = load_image_shape_quick(image_paths[0])
+    width, height = _image_file_resolution_wh(image_paths[0])
+    # height, width, _ = load_image_shape_quick(image_paths[0])
 
     annotation_path = Path(annotation_path).resolve()
     if not annotation_path.is_file():
@@ -97,7 +100,7 @@ def load_cvat_video_annotations(
                 np.fromstring(points_str.replace(";", ","), sep=",").reshape(-1, 2)
                 for points_str, _, _ in polygons
             ]
-            merged_mask = polygons_to_mask(
+            merged_mask = polygon_to_mask(
                 polygons_np, resolution_wh=(width, height)
             ).astype(bool)
 
